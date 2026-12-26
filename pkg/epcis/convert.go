@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/dnoe/epcislint/pkg/dict"
@@ -22,7 +23,7 @@ func transformID(raw, mode string) string {
 		return raw
 	}
 	parsed, err := gs1.ParseIdentifier(raw, 7)
-	if err != nil {
+	if err != nil || !parsed.CheckDigitOK {
 		return raw
 	}
 	switch mode {
@@ -82,6 +83,9 @@ func renderJSONLD(doc *Document, idMode string) ([]byte, error) {
 		} else if ev.EventHash != "" {
 			em["eventID"] = ev.EventHash
 		}
+		if ev.RecordTime != "" {
+			em["recordTime"] = ev.RecordTime
+		}
 		if ev.Action != "" {
 			em["action"] = ev.Action
 		}
@@ -90,6 +94,22 @@ func renderJSONLD(doc *Document, idMode string) ([]byte, error) {
 		}
 		if ev.Disposition != "" {
 			em["disposition"] = dict.NormalizeDisposition(ev.Disposition)
+		}
+		if len(ev.PersistentDisposition) > 0 {
+			pd := map[string][]string{}
+			for k, vals := range ev.PersistentDisposition {
+				if len(vals) == 0 {
+					continue
+				}
+				norm := make([]string, len(vals))
+				for i, v := range vals {
+					norm[i] = dict.NormalizeDisposition(v)
+				}
+				pd[k] = norm
+			}
+			if len(pd) > 0 {
+				em["persistentDisposition"] = pd
+			}
 		}
 		if ev.ParentID != "" {
 			em["parentID"] = transformID(ev.ParentID, idMode)
@@ -171,7 +191,17 @@ func renderJSONLD(doc *Document, idMode string) ([]byte, error) {
 			em["transformationID"] = ev.TransformationID
 		}
 		if ev.ErrorDeclaration != nil {
-			em["errorDeclaration"] = ev.ErrorDeclaration
+			ed := map[string]any{}
+			if ev.ErrorDeclaration.DeclarationTime != "" {
+				ed["declarationTime"] = ev.ErrorDeclaration.DeclarationTime
+			}
+			if ev.ErrorDeclaration.Reason != "" {
+				ed["reason"] = ev.ErrorDeclaration.Reason
+			}
+			if len(ev.ErrorDeclaration.CorrectiveIDs) > 0 {
+				ed["correctiveEventIDs"] = ev.ErrorDeclaration.CorrectiveIDs
+			}
+			em["errorDeclaration"] = ed
 		}
 		events = append(events, em)
 	}
@@ -194,21 +224,34 @@ func renderJSONLD(doc *Document, idMode string) ([]byte, error) {
 	if doc.DocumentID != "" {
 		out["instanceIdentifier"] = doc.DocumentID
 	}
+	if doc.HasDSCSAStmt {
+		out["transactionStatement"] = "DSCSA Transaction Statement Attested"
+	}
 	if len(doc.MasterData) > 0 {
 		byType := map[string][]map[string]any{}
 		for _, v := range doc.MasterData {
-			attrs := make([]map[string]string, 0, len(v.Attributes))
-			for k, val := range v.Attributes {
-				attrs = append(attrs, map[string]string{"id": k, "attribute": val})
+			attrKeys := make([]string, 0, len(v.Attributes))
+			for k := range v.Attributes {
+				attrKeys = append(attrKeys, k)
+			}
+			sort.Strings(attrKeys)
+			attrs := make([]map[string]string, 0, len(attrKeys))
+			for _, k := range attrKeys {
+				attrs = append(attrs, map[string]string{"id": k, "attribute": v.Attributes[k]})
 			}
 			byType[v.Type] = append(byType[v.Type], map[string]any{
 				"id":         transformID(v.ID, idMode),
 				"attributes": attrs,
 			})
 		}
-		vlist := make([]map[string]any, 0, len(byType))
-		for t, els := range byType {
-			vlist = append(vlist, map[string]any{"type": t, "vocabularyElementList": els})
+		typeKeys := make([]string, 0, len(byType))
+		for t := range byType {
+			typeKeys = append(typeKeys, t)
+		}
+		sort.Strings(typeKeys)
+		vlist := make([]map[string]any, 0, len(typeKeys))
+		for _, t := range typeKeys {
+			vlist = append(vlist, map[string]any{"type": t, "vocabularyElementList": byType[t]})
 		}
 		out["epcisHeader"] = map[string]any{
 			"epcisMasterData": map[string]any{
@@ -277,18 +320,32 @@ func renderXML(doc *Document, v2 bool, idMode string) ([]byte, error) {
 			for _, v := range doc.MasterData {
 				byType[v.Type] = append(byType[v.Type], v)
 			}
-			for vt, els := range byType {
+			typeKeys := make([]string, 0, len(byType))
+			for vt := range byType {
+				typeKeys = append(typeKeys, vt)
+			}
+			sort.Strings(typeKeys)
+			for _, vt := range typeKeys {
+				els := byType[vt]
 				fmt.Fprintf(&buf, "      <Vocabulary type=\"%s\"><VocabularyElementList>\n", escXML(vt))
 				for _, ve := range els {
 					fmt.Fprintf(&buf, "        <VocabularyElement id=\"%s\">\n", escXML(transformID(ve.ID, idMode)))
-					for ak, av := range ve.Attributes {
-						fmt.Fprintf(&buf, "          <attribute id=\"%s\">%s</attribute>\n", escXML(ak), escXML(av))
+					attrKeys := make([]string, 0, len(ve.Attributes))
+					for ak := range ve.Attributes {
+						attrKeys = append(attrKeys, ak)
+					}
+					sort.Strings(attrKeys)
+					for _, ak := range attrKeys {
+						fmt.Fprintf(&buf, "          <attribute id=\"%s\">%s</attribute>\n", escXML(ak), escXML(ve.Attributes[ak]))
 					}
 					buf.WriteString("        </VocabularyElement>\n")
 				}
 				buf.WriteString("      </VocabularyElementList></Vocabulary>\n")
 			}
 			buf.WriteString("    </VocabularyList></EPCISMasterData></extension>\n")
+		}
+		if doc.HasDSCSAStmt {
+			buf.WriteString("    <cbvmda:transactionStatement>DSCSA Transaction Statement Attested</cbvmda:transactionStatement>\n")
 		}
 		buf.WriteString("  </EPCISHeader>\n")
 	}
@@ -301,6 +358,9 @@ func renderXML(doc *Document, v2 bool, idMode string) ([]byte, error) {
 		}
 		fmt.Fprintf(&buf, "    <%s>\n", evTag)
 		fmt.Fprintf(&buf, "      <eventTime>%s</eventTime>\n", escXML(ev.EventTime))
+		if ev.RecordTime != "" {
+			fmt.Fprintf(&buf, "      <recordTime>%s</recordTime>\n", escXML(ev.RecordTime))
+		}
 		fmt.Fprintf(&buf, "      <eventTimeZoneOffset>%s</eventTimeZoneOffset>\n", escXML(ev.EventTimeZoneOffset))
 		if ev.EventID != "" || ev.EventHash != "" {
 			id := ev.EventID
@@ -309,6 +369,23 @@ func renderXML(doc *Document, v2 bool, idMode string) ([]byte, error) {
 			}
 			fmt.Fprintf(&buf, "      <baseExtension><eventID>%s</eventID></baseExtension>\n", escXML(id))
 		}
+		if ev.ErrorDeclaration != nil {
+			buf.WriteString("      <errorDeclaration>\n")
+			if ev.ErrorDeclaration.DeclarationTime != "" {
+				fmt.Fprintf(&buf, "        <declarationTime>%s</declarationTime>\n", escXML(ev.ErrorDeclaration.DeclarationTime))
+			}
+			if ev.ErrorDeclaration.Reason != "" {
+				fmt.Fprintf(&buf, "        <reason>%s</reason>\n", escXML(ev.ErrorDeclaration.Reason))
+			}
+			if len(ev.ErrorDeclaration.CorrectiveIDs) > 0 {
+				buf.WriteString("        <correctiveEventIDs>\n")
+				for _, cid := range ev.ErrorDeclaration.CorrectiveIDs {
+					fmt.Fprintf(&buf, "          <correctiveEventID>%s</correctiveEventID>\n", escXML(cid))
+				}
+				buf.WriteString("        </correctiveEventIDs>\n")
+			}
+			buf.WriteString("      </errorDeclaration>\n")
+		}
 		if ev.ParentID != "" {
 			fmt.Fprintf(&buf, "      <parentID>%s</parentID>\n", escXML(transformID(ev.ParentID, idMode)))
 		}
@@ -316,6 +393,13 @@ func renderXML(doc *Document, v2 bool, idMode string) ([]byte, error) {
 		writeXMLEPCList(&buf, "childEPCs", transformIDs(ev.ChildEPCs, idMode))
 		writeXMLEPCList(&buf, "inputEPCList", transformIDs(ev.InputEPCList, idMode))
 		writeXMLEPCList(&buf, "outputEPCList", transformIDs(ev.OutputEPCList, idMode))
+		writeXMLQuantityList(&buf, "quantityList", ev.QuantityList, idMode)
+		writeXMLQuantityList(&buf, "childQuantityList", ev.ChildQuantityList, idMode)
+		writeXMLQuantityList(&buf, "inputQuantityList", ev.InputQuantityList, idMode)
+		writeXMLQuantityList(&buf, "outputQuantityList", ev.OutputQuantityList, idMode)
+		if ev.TransformationID != "" {
+			fmt.Fprintf(&buf, "      <transformationID>%s</transformationID>\n", escXML(ev.TransformationID))
+		}
 		if ev.Action != "" {
 			fmt.Fprintf(&buf, "      <action>%s</action>\n", escXML(ev.Action))
 		}
@@ -332,6 +416,28 @@ func renderXML(doc *Document, v2 bool, idMode string) ([]byte, error) {
 				dp = dict.CBVDispositionPrefix + dp
 			}
 			fmt.Fprintf(&buf, "      <disposition>%s</disposition>\n", escXML(dp))
+		}
+		if len(ev.PersistentDisposition) > 0 {
+			pdKeys := make([]string, 0, len(ev.PersistentDisposition))
+			for k, vals := range ev.PersistentDisposition {
+				if len(vals) > 0 && (k == "add" || k == "set" || k == "unset") {
+					pdKeys = append(pdKeys, k)
+				}
+			}
+			sort.Strings(pdKeys)
+			if len(pdKeys) > 0 {
+				buf.WriteString("      <persistentDisposition>\n")
+				for _, k := range pdKeys {
+					for _, rawD := range ev.PersistentDisposition[k] {
+						dp := dict.NormalizeDisposition(rawD)
+						if !v2 {
+							dp = dict.CBVDispositionPrefix + dp
+						}
+						fmt.Fprintf(&buf, "        <%s>%s</%s>\n", k, escXML(dp), k)
+					}
+				}
+				buf.WriteString("      </persistentDisposition>\n")
+			}
 		}
 		if ev.ReadPoint != "" {
 			fmt.Fprintf(&buf, "      <readPoint><id>%s</id></readPoint>\n", escXML(transformID(ev.ReadPoint, idMode)))
@@ -372,7 +478,7 @@ func renderXML(doc *Document, v2 bool, idMode string) ([]byte, error) {
 			}
 			buf.WriteString("      </destinationList>\n")
 		}
-		if ev.ILMD != nil && (ev.ILMD.LotNumber != "" || ev.ILMD.ExpirationDate != "") {
+		if ev.ILMD != nil && (ev.ILMD.LotNumber != "" || ev.ILMD.ExpirationDate != "" || len(ev.ILMD.Extra) > 0) {
 			if v2 {
 				buf.WriteString("      <ilmd>\n")
 			} else {
@@ -383,6 +489,16 @@ func renderXML(doc *Document, v2 bool, idMode string) ([]byte, error) {
 			}
 			if ev.ILMD.ExpirationDate != "" {
 				fmt.Fprintf(&buf, "        <cbvmda:itemExpirationDate>%s</cbvmda:itemExpirationDate>\n", escXML(ev.ILMD.ExpirationDate))
+			}
+			if len(ev.ILMD.Extra) > 0 {
+				ekeys := make([]string, 0, len(ev.ILMD.Extra))
+				for k := range ev.ILMD.Extra {
+					ekeys = append(ekeys, k)
+				}
+				sort.Strings(ekeys)
+				for _, k := range ekeys {
+					fmt.Fprintf(&buf, "        <%s>%s</%s>\n", k, escXML(ev.ILMD.Extra[k]), k)
+				}
 			}
 			if v2 {
 				buf.WriteString("      </ilmd>\n")
@@ -403,6 +519,23 @@ func writeXMLEPCList(buf *bytes.Buffer, tag string, ids []string) {
 	fmt.Fprintf(buf, "      <%s>\n", tag)
 	for _, id := range ids {
 		fmt.Fprintf(buf, "        <epc>%s</epc>\n", escXML(id))
+	}
+	fmt.Fprintf(buf, "      </%s>\n", tag)
+}
+
+func writeXMLQuantityList(buf *bytes.Buffer, tag string, list []QuantityElement, idMode string) {
+	if len(list) == 0 {
+		return
+	}
+	fmt.Fprintf(buf, "      <%s>\n", tag)
+	for _, q := range list {
+		buf.WriteString("        <quantityElement>\n")
+		fmt.Fprintf(buf, "          <epcClass>%s</epcClass>\n", escXML(transformID(q.EPCClass, idMode)))
+		fmt.Fprintf(buf, "          <quantity>%s</quantity>\n", escXML(q.Quantity.String()))
+		if q.UOM != "" {
+			fmt.Fprintf(buf, "          <uom>%s</uom>\n", escXML(q.UOM))
+		}
+		buf.WriteString("        </quantityElement>\n")
 	}
 	fmt.Fprintf(buf, "      </%s>\n", tag)
 }

@@ -91,7 +91,7 @@ func Audit(doc *Document, profile string) AuditReport {
 				Code:        "ERR_GTIN_CHECK_DIGIT",
 				EventIndex:  evIdx,
 				Field:       field,
-				Message:     fmt.Sprintf("GS1 Mod-10 check digit mismatch on %q (expected %c)", raw, parsed.CheckDigit),
+				Message:     fmt.Sprintf("GS1 Mod-10 check digit mismatch on %q (expected %s)", raw, parsed.CheckDigit),
 				Remediation: "Recompute check digit using epcislint decode.",
 			})
 		}
@@ -106,6 +106,9 @@ func Audit(doc *Document, profile string) AuditReport {
 			})
 		}
 	}
+
+	checkID(0, "sbdh.sender", doc.Sender)
+	checkID(0, "sbdh.receiver", doc.Receiver)
 
 	for _, ev := range doc.Events {
 		if ev.EventTimeZoneOffset == "" {
@@ -147,6 +150,24 @@ func Audit(doc *Document, profile string) AuditReport {
 		}
 		for _, id := range ev.ChildEPCs {
 			checkID(ev.Index, "childEPCs", id)
+		}
+		for _, id := range ev.InputEPCList {
+			checkID(ev.Index, "inputEPCList", id)
+		}
+		for _, id := range ev.OutputEPCList {
+			checkID(ev.Index, "outputEPCList", id)
+		}
+		for _, q := range ev.QuantityList {
+			checkID(ev.Index, "quantityList", q.EPCClass)
+		}
+		for _, q := range ev.ChildQuantityList {
+			checkID(ev.Index, "childQuantityList", q.EPCClass)
+		}
+		for _, q := range ev.InputQuantityList {
+			checkID(ev.Index, "inputQuantityList", q.EPCClass)
+		}
+		for _, q := range ev.OutputQuantityList {
+			checkID(ev.Index, "outputQuantityList", q.EPCClass)
 		}
 		for _, s := range ev.SourceList {
 			checkID(ev.Index, "sourceList", s.Value)

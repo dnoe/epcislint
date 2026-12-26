@@ -63,7 +63,21 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 	var curTxStmt bool
 	var curText strings.Builder
 	var inSBDHSender, inSBDHReceiver bool
-	var inSection string // epcList, childEPCs, inputEPCList, outputEPCList, quantityList, childQuantityList, inputQuantityList, outputQuantityList, sourceList, destinationList, bizTransactionList, ilmd, errorDeclaration, readPoint, bizLocation, correctiveEventIDs, addDisp, setDisp
+	var sectionStack []string
+	curSection := func() string {
+		if len(sectionStack) == 0 {
+			return ""
+		}
+		return sectionStack[len(sectionStack)-1]
+	}
+	pushSection := func(sec string) {
+		sectionStack = append(sectionStack, sec)
+	}
+	popSection := func(sec string) {
+		if len(sectionStack) > 0 && sectionStack[len(sectionStack)-1] == sec {
+			sectionStack = sectionStack[:len(sectionStack)-1]
+		}
+	}
 
 	for {
 		tok, err := dec.Token()
@@ -91,15 +105,13 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 					}
 				}
 			}
-			if name == "Sender" {
+			if name == "Sender" && hasAncestor(stack, "StandardBusinessDocumentHeader") {
 				inSBDHSender = true
-			} else if name == "Receiver" {
+			} else if name == "Receiver" && hasAncestor(stack, "StandardBusinessDocumentHeader") {
 				inSBDHReceiver = true
 			} else if strings.EqualFold(name, "transactionStatement") {
 				curTxStmt = true
 				doc.HasDSCSAStmt = true
-			} else if name == "StandardBusinessDocumentHeader" {
-				doc.HasSBDH = true
 			} else if name == "Vocabulary" {
 				for _, a := range t.Attr {
 					if a.Name.Local == "type" {
@@ -127,7 +139,7 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 				switch name {
 				case "ObjectEvent", "AggregationEvent", "TransactionEvent", "TransformationEvent", "AssociationEvent", "QuantityEvent":
 					curEvent = &Event{Type: name}
-					inSection = ""
+					sectionStack = sectionStack[:0]
 				}
 				continue
 			}
@@ -136,7 +148,7 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 			case "epcList", "childEPCs", "inputEPCList", "outputEPCList",
 				"quantityList", "childQuantityList", "inputQuantityList", "outputQuantityList",
 				"sourceList", "destinationList", "bizTransactionList", "ilmd", "readPoint", "bizLocation", "errorDeclaration", "correctiveEventIDs":
-				inSection = name
+				pushSection(name)
 				if name == "ilmd" && curEvent.ILMD == nil {
 					curEvent.ILMD = &ILMD{}
 				}
@@ -161,11 +173,15 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 				}
 			case "add":
 				if hasAncestor(stack, "persistentDisposition") {
-					inSection = "addDisp"
+					pushSection("addDisp")
 				}
 			case "set":
 				if hasAncestor(stack, "persistentDisposition") {
-					inSection = "setDisp"
+					pushSection("setDisp")
+				}
+			case "unset":
+				if hasAncestor(stack, "persistentDisposition") {
+					pushSection("unsetDisp")
 				}
 			}
 
@@ -176,7 +192,7 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 			name := t.Name.Local
 			val := strings.TrimSpace(curText.String())
 
-			if name == "Identifier" {
+			if name == "Identifier" && hasAncestor(stack, "StandardBusinessDocumentHeader") {
 				if inSBDHSender && doc.Sender == "" && val != "" {
 					doc.Sender = val
 				} else if inSBDHReceiver && doc.Receiver == "" && val != "" {
@@ -227,14 +243,14 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 						curEvent.ErrorDeclaration.Reason = val
 					}
 				case "id":
-					if inSection == "readPoint" {
+					if curSection() == "readPoint" {
 						curEvent.ReadPoint = val
-					} else if inSection == "bizLocation" {
+					} else if curSection() == "bizLocation" {
 						curEvent.BizLocation = val
 					}
 				case "epc":
 					if val != "" {
-						switch inSection {
+						switch curSection() {
 						case "epcList":
 							curEvent.EPCList = append(curEvent.EPCList, val)
 						case "childEPCs":
@@ -263,7 +279,7 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 					}
 				case "quantityElement":
 					if curQty != nil {
-						switch inSection {
+						switch curSection() {
 						case "quantityList":
 							curEvent.QuantityList = append(curEvent.QuantityList, *curQty)
 						case "childQuantityList":
@@ -301,28 +317,42 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 						curEvent.ErrorDeclaration.CorrectiveIDs = append(curEvent.ErrorDeclaration.CorrectiveIDs, val)
 					}
 				case "lotNumber":
-					if inSection == "ilmd" && curEvent.ILMD != nil {
+					if curSection() == "ilmd" && curEvent.ILMD != nil {
 						curEvent.ILMD.LotNumber = val
 					}
 				case "itemExpirationDate", "expirationDate":
-					if inSection == "ilmd" && curEvent.ILMD != nil {
+					if curSection() == "ilmd" && curEvent.ILMD != nil {
 						curEvent.ILMD.ExpirationDate = val
 					}
 				case "add":
-					if inSection == "addDisp" && val != "" {
-						if curEvent.PersistentDisposition == nil {
-							curEvent.PersistentDisposition = map[string][]string{}
+					if curSection() == "addDisp" {
+						if val != "" {
+							if curEvent.PersistentDisposition == nil {
+								curEvent.PersistentDisposition = map[string][]string{}
+							}
+							curEvent.PersistentDisposition["add"] = append(curEvent.PersistentDisposition["add"], dict.NormalizeDisposition(val))
 						}
-						curEvent.PersistentDisposition["add"] = append(curEvent.PersistentDisposition["add"], dict.NormalizeDisposition(val))
-						inSection = ""
+						popSection("addDisp")
 					}
 				case "set":
-					if inSection == "setDisp" && val != "" {
-						if curEvent.PersistentDisposition == nil {
-							curEvent.PersistentDisposition = map[string][]string{}
+					if curSection() == "setDisp" {
+						if val != "" {
+							if curEvent.PersistentDisposition == nil {
+								curEvent.PersistentDisposition = map[string][]string{}
+							}
+							curEvent.PersistentDisposition["set"] = append(curEvent.PersistentDisposition["set"], dict.NormalizeDisposition(val))
 						}
-						curEvent.PersistentDisposition["set"] = append(curEvent.PersistentDisposition["set"], dict.NormalizeDisposition(val))
-						inSection = ""
+						popSection("setDisp")
+					}
+				case "unset":
+					if curSection() == "unsetDisp" {
+						if val != "" {
+							if curEvent.PersistentDisposition == nil {
+								curEvent.PersistentDisposition = map[string][]string{}
+							}
+							curEvent.PersistentDisposition["unset"] = append(curEvent.PersistentDisposition["unset"], dict.NormalizeDisposition(val))
+						}
+						popSection("unsetDisp")
 					}
 				case "transactionStatement", "certification":
 					if curTxStmt || strings.Contains(strings.ToLower(val), "dscsa") {
@@ -331,13 +361,13 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 				case "epcList", "childEPCs", "inputEPCList", "outputEPCList",
 					"quantityList", "childQuantityList", "inputQuantityList", "outputQuantityList",
 					"sourceList", "destinationList", "bizTransactionList", "ilmd", "readPoint", "bizLocation", "errorDeclaration", "correctiveEventIDs":
-					inSection = ""
+					popSection(name)
 				case "ObjectEvent", "AggregationEvent", "TransactionEvent", "TransformationEvent", "AssociationEvent", "QuantityEvent":
 					doc.Events = append(doc.Events, *curEvent)
 					curEvent = nil
-					inSection = ""
+					sectionStack = sectionStack[:0]
 				default:
-					if inSection == "ilmd" && curEvent.ILMD != nil && val != "" {
+					if curSection() == "ilmd" && curEvent.ILMD != nil && val != "" {
 						if curEvent.ILMD.Extra == nil {
 							curEvent.ILMD.Extra = map[string]string{}
 						}
@@ -352,6 +382,7 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 			}
 		}
 	}
+	doc.HasSBDH = doc.Sender != "" && doc.Receiver != ""
 	return doc, nil
 }
 
@@ -432,6 +463,9 @@ func parseJSONLD(raw []byte) (*Document, error) {
 	if stmt := strField(root, "transactionStatement"); stmt != "" {
 		doc.HasDSCSAStmt = true
 	}
+	if stmt := strField(root, "cbvmda:transactionStatement"); stmt != "" {
+		doc.HasDSCSAStmt = true
+	}
 
 	body, ok := root["epcisBody"].(map[string]any)
 	if !ok {
@@ -468,10 +502,19 @@ func parseJSONLD(raw []byte) (*Document, error) {
 		if bl, ok := em["bizLocation"].(map[string]any); ok {
 			ev.BizLocation = strField(bl, "id")
 		}
-		ev.QuantityList = parseQtySlice(em["quantityList"])
-		ev.ChildQuantityList = parseQtySlice(em["childQuantityList"])
-		ev.InputQuantityList = parseQtySlice(em["inputQuantityList"])
-		ev.OutputQuantityList = parseQtySlice(em["outputQuantityList"])
+		var qErr error
+		if ev.QuantityList, qErr = parseQtySlice(em["quantityList"]); qErr != nil {
+			return nil, fmt.Errorf("invalid quantityList: %w", qErr)
+		}
+		if ev.ChildQuantityList, qErr = parseQtySlice(em["childQuantityList"]); qErr != nil {
+			return nil, fmt.Errorf("invalid childQuantityList: %w", qErr)
+		}
+		if ev.InputQuantityList, qErr = parseQtySlice(em["inputQuantityList"]); qErr != nil {
+			return nil, fmt.Errorf("invalid inputQuantityList: %w", qErr)
+		}
+		if ev.OutputQuantityList, qErr = parseQtySlice(em["outputQuantityList"]); qErr != nil {
+			return nil, fmt.Errorf("invalid outputQuantityList: %w", qErr)
+		}
 
 		if btl, ok := em["bizTransactionList"].([]any); ok {
 			for _, x := range btl {
@@ -505,17 +548,13 @@ func parseJSONLD(raw []byte) (*Document, error) {
 		}
 		if pd, ok := em["persistentDisposition"].(map[string]any); ok {
 			ev.PersistentDisposition = map[string][]string{}
-			if add := strSliceField(pd, "add"); len(add) > 0 {
-				for i := range add {
-					add[i] = dict.NormalizeDisposition(add[i])
+			for _, op := range []string{"add", "set", "unset"} {
+				if list := strSliceField(pd, op); len(list) > 0 {
+					for i := range list {
+						list[i] = dict.NormalizeDisposition(list[i])
+					}
+					ev.PersistentDisposition[op] = list
 				}
-				ev.PersistentDisposition["add"] = add
-			}
-			if set := strSliceField(pd, "set"); len(set) > 0 {
-				for i := range set {
-					set[i] = dict.NormalizeDisposition(set[i])
-				}
-				ev.PersistentDisposition["set"] = set
 			}
 		}
 		if ilmd, ok := em["ilmd"].(map[string]any); ok {
@@ -550,10 +589,10 @@ func parseJSONLD(raw []byte) (*Document, error) {
 	return doc, nil
 }
 
-func parseQtySlice(raw any) []QuantityElement {
+func parseQtySlice(raw any) ([]QuantityElement, error) {
 	arr, ok := raw.([]any)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	out := make([]QuantityElement, 0, len(arr))
 	for _, x := range arr {
@@ -566,13 +605,15 @@ func parseQtySlice(raw any) []QuantityElement {
 			UOM:      strField(m, "uom"),
 		}
 		if qs := anyToString(m["quantity"]); qs != "" {
-			if d, err := ParseExactDecimal(qs); err == nil {
-				qe.Quantity = d
+			d, err := ParseExactDecimal(qs)
+			if err != nil {
+				return nil, fmt.Errorf("invalid quantity %q: %w", qs, err)
 			}
+			qe.Quantity = d
 		}
 		out = append(out, qe)
 	}
-	return out
+	return out, nil
 }
 
 func strField(m map[string]any, key string) string {

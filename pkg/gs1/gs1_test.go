@@ -124,4 +124,23 @@ func TestParseBarcodeHumanAndFNC1(t *testing.T) {
 	if r3.Valid || len(r3.Errors) < 2 {
 		t.Fatalf("expected invalid GTIN+date errors, got: %+v", r3)
 	}
+
+	qr := "]Q3010030001234567121SNQR1"
+	if !IsBarcodeInput(qr) {
+		t.Fatalf("expected IsBarcodeInput(]Q3...) to be true")
+	}
+	rqr := ParseBarcode(qr)
+	if !rqr.Valid || rqr.Symbology != "GS1 QR Code" {
+		t.Fatalf("expected valid GS1 QR Code parse, got %+v", rqr)
+	}
+}
+
+func TestParsedIDCheckDigitJSONString(t *testing.T) {
+	id, err := ParseIdentifier("00300012345671", 7)
+	if err != nil {
+		t.Fatalf("ParseIdentifier: %v", err)
+	}
+	if id.CheckDigit != "1" {
+		t.Fatalf("expected CheckDigit string \"1\", got %q", id.CheckDigit)
+	}
 }

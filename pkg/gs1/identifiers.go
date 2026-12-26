@@ -29,7 +29,14 @@ type ParsedID struct {
 	QualifierAI   string `json:"qualifier_ai,omitempty"`
 	QualifierVal  string `json:"qualifier_val,omitempty"`
 	CheckDigitOK  bool   `json:"check_digit_ok"`
-	CheckDigit    byte   `json:"check_digit,omitempty"`
+	CheckDigit    string `json:"check_digit,omitempty"`
+}
+
+// IsBarcodeInput reports whether raw looks like a parenthesized or FNC1/AIM-prefixed GS1 barcode string.
+func IsBarcodeInput(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return strings.Contains(s, "(") || strings.Contains(s, "\x1d") ||
+		strings.HasPrefix(s, "]C1") || strings.HasPrefix(s, "]d2") || strings.HasPrefix(s, "]Q3")
 }
 
 func isDigits(s string) bool {
@@ -156,7 +163,7 @@ func parseBareNumericKey(digits string, gcpLen int) (ParsedID, error) {
 		Original:     digits,
 		PrimaryKey:   digits,
 		CheckDigitOK: ok,
-		CheckDigit:   exp,
+		CheckDigit:   string(exp),
 	}
 	switch len(digits) {
 	case 18:
@@ -234,7 +241,7 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		out.CompanyPrefix = gcp
 		out.PrimaryKey = gtin14
 		out.PrimaryAI = "01"
-		out.CheckDigit = cd
+		out.CheckDigit = string(cd)
 		if kind == "idpat" || ser == "*" {
 			out.DigitalLink = fmt.Sprintf("%s/01/%s", DefaultDigitalLinkResolver, gtin14)
 		} else {
@@ -270,7 +277,7 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		out.PrimaryAI = "01"
 		out.QualifierAI = "10"
 		out.QualifierVal = lot
-		out.CheckDigit = cd
+		out.CheckDigit = string(cd)
 		out.DigitalLink = fmt.Sprintf("%s/01/%s/10/%s", DefaultDigitalLinkResolver, gtin14, gs1PercentEncode(lot))
 		return out, nil
 
@@ -294,7 +301,7 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		out.CompanyPrefix = gcp
 		out.PrimaryKey = sscc18
 		out.PrimaryAI = "00"
-		out.CheckDigit = cd
+		out.CheckDigit = string(cd)
 		out.DigitalLink = fmt.Sprintf("%s/00/%s", DefaultDigitalLinkResolver, sscc18)
 		return out, nil
 
@@ -320,7 +327,7 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		out.CompanyPrefix = gcp
 		out.PrimaryKey = gln13
 		out.PrimaryAI = "414"
-		out.CheckDigit = cd
+		out.CheckDigit = string(cd)
 		if ext != "" && ext != "0" {
 			out.QualifierAI = "254"
 			out.QualifierVal = ext
@@ -353,7 +360,7 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		out.PrimaryKey = grai14
 		out.PrimaryAI = "8003"
 		out.QualifierVal = ser
-		out.CheckDigit = cd
+		out.CheckDigit = string(cd)
 		out.DigitalLink = fmt.Sprintf("%s/8003/%s%s", DefaultDigitalLinkResolver, grai14, gs1PercentEncode(ser))
 		return out, nil
 
@@ -425,7 +432,7 @@ func parseDigitalLink(raw string, gcpLen int) (ParsedID, error) {
 		}
 		out.Type = "sscc"
 		out.CheckDigitOK = ok
-		out.CheckDigit = exp
+		out.CheckDigit = string(exp)
 		ext := prim.val[:1]
 		body := prim.val[1:17]
 		gcp, ser := SplitPrefix(body, gcpLen)
@@ -444,7 +451,7 @@ func parseDigitalLink(raw string, gcpLen int) (ParsedID, error) {
 		gtin14 := strings.Repeat("0", 14-len(prim.val)) + prim.val
 		out.PrimaryKey = gtin14
 		out.CheckDigitOK = ok
-		out.CheckDigit = exp
+		out.CheckDigit = string(exp)
 		ind := gtin14[:1]
 		body := gtin14[1:13]
 		gcp, item := SplitPrefix(body, gcpLen)
@@ -483,7 +490,7 @@ func parseDigitalLink(raw string, gcpLen int) (ParsedID, error) {
 		}
 		out.Type = "sgln"
 		out.CheckDigitOK = ok
-		out.CheckDigit = exp
+		out.CheckDigit = string(exp)
 		body := prim.val[:12]
 		gcp, loc := SplitPrefix(body, gcpLen)
 		out.CompanyPrefix = gcp
@@ -508,7 +515,7 @@ func parseDigitalLink(raw string, gcpLen int) (ParsedID, error) {
 		}
 		out.Type = "grai"
 		out.CheckDigitOK = ok
-		out.CheckDigit = exp
+		out.CheckDigit = string(exp)
 		gcp, assetType := SplitPrefix(prim.val[1:13], gcpLen)
 		out.CompanyPrefix = gcp
 		ser := prim.val[14:]

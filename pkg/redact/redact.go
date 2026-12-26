@@ -16,17 +16,122 @@ type Result struct {
 }
 
 var (
-	reSGTIN = regexp.MustCompile(`urn:epc:id:sgtin:(\d{6,12})\.(\d{1,7})\.([A-Za-z0-9%._-]+)`)
-	reSSCC  = regexp.MustCompile(`urn:epc:id:sscc:(\d{6,12})\.(\d{5,11})`)
-	reSGLN  = regexp.MustCompile(`urn:epc:id:sgln:(\d{6,12})\.(\d{1,6})\.([A-Za-z0-9%._-]+)`)
-	reLGTIN = regexp.MustCompile(`urn:epc:class:lgtin:(\d{6,12})\.(\d{1,7})\.([A-Za-z0-9%._-]+)`)
-	reDL01  = regexp.MustCompile(`https://[^\s"<]+/01/(\d{14})(?:/10/([A-Za-z0-9%._-]+))?(?:/21/([A-Za-z0-9%._-]+))?`)
-	reLot   = regexp.MustCompile(`(<(?:cbvmda:)?lotNumber>)([^<]+)(</(?:cbvmda:)?lotNumber>)`)
-	reLotJ  = regexp.MustCompile(`("(?:cbvmda:)?lotNumber"\s*:\s*")([^"]+)(")`)
-	reTx    = regexp.MustCompile(`(<bizTransaction[^>]*>)([^<]+)(</bizTransaction>)`)
-	reTxJ   = regexp.MustCompile(`("bizTransaction"\s*:\s*")([^"]+)(")`)
-	reName  = regexp.MustCompile(`(<attribute[^>]*#name"[^>]*>)([^<]+)(</attribute>)`)
+	reSGTIN    = regexp.MustCompile(`urn:epc:id:sgtin:(\d{6,12})\.(\d{1,7})\.([A-Za-z0-9%._-]+)`)
+	reSSCC     = regexp.MustCompile(`urn:epc:id:sscc:(\d{6,12})\.(\d{5,11})`)
+	reSGLN     = regexp.MustCompile(`urn:epc:id:sgln:(\d{6,12})\.(\d{1,6})\.([A-Za-z0-9%._-]+)`)
+	reLGTIN    = regexp.MustCompile(`urn:epc:class:lgtin:(\d{6,12})\.(\d{1,7})\.([A-Za-z0-9%._-]+)`)
+	reDL       = regexp.MustCompile(`https?://[^\s"'<>]+/(?:01/\d{14}|00/\d{18}|414/\d{13})[^\s"'<>]*`)
+	reSBDHId   = regexp.MustCompile(`(<(?:sbdh:)?Identifier\b[^>]*>)([^<]+)(</(?:sbdh:)?Identifier>)`)
+	rePartyJ   = regexp.MustCompile(`("(?:sender|receiver)"\s*:\s*")(\d{13})(")`)
+	reLot      = regexp.MustCompile(`(<(?:cbvmda:)?lotNumber>)([^<]+)(</(?:cbvmda:)?lotNumber>)`)
+	reLotJ     = regexp.MustCompile(`("(?:cbvmda:)?lotNumber"\s*:\s*")([^"]+)(")`)
+	reTx       = regexp.MustCompile(`(<bizTransaction[^>]*>)([^<]+)(</bizTransaction>)`)
+	reTxJ      = regexp.MustCompile(`("bizTransaction"\s*:\s*")([^"]+)(")`)
+	reAttrXML  = regexp.MustCompile(`(<attribute\b[^>]*>)([^<]+)(</attribute>)`)
+	reAttrJSON = regexp.MustCompile(`("attribute"\s*:\s*")([^"]+)(")`)
 )
+
+func redactGLN13(val string) string {
+	body := detDigits("gln:"+val[:12], 12)
+	cd, _ := gs1.ComputeMod10(body)
+	return body + string(cd)
+}
+
+func redactDigitalLink(raw string, count *int) string {
+	pathPart := raw
+	queryPart := ""
+	if qIdx := strings.IndexByte(raw, '?'); qIdx >= 0 {
+		pathPart = raw[:qIdx]
+		queryPart = raw[qIdx+1:]
+	}
+	schemeEnd := strings.Index(pathPart, "://")
+	if schemeEnd < 0 {
+		return raw
+	}
+	restStart := strings.IndexByte(pathPart[schemeEnd+3:], '/')
+	if restStart < 0 {
+		return raw
+	}
+	split := schemeEnd + 3 + restStart
+	prefix := pathPart[:split]
+	segs := strings.Split(strings.TrimPrefix(pathPart[split:], "/"), "/")
+	changed := false
+	for i := 0; i+1 < len(segs); i += 2 {
+		ai := segs[i]
+		val := segs[i+1]
+		switch ai {
+		case "01":
+			if len(val) == 14 {
+				body := val[:1] + detDigits("gtin:"+val[1:13], 12)
+				cd, _ := gs1.ComputeMod10(body)
+				segs[i+1] = body + string(cd)
+				changed = true
+			}
+		case "00":
+			if len(val) == 18 {
+				body := val[:1] + detDigits("sscc:"+val[1:17], 16)
+				cd, _ := gs1.ComputeMod10(body)
+				segs[i+1] = body + string(cd)
+				changed = true
+			}
+		case "414":
+			if len(val) == 13 {
+				segs[i+1] = redactGLN13(val)
+				changed = true
+			}
+		case "10":
+			segs[i+1] = detTag("lot:"+val, "LOT")
+			changed = true
+		case "21":
+			segs[i+1] = detTag("ser:"+val, "SN")
+			changed = true
+		case "254":
+			if val != "" && val != "0" {
+				segs[i+1] = detTag("ext:"+val, "EXT")
+				changed = true
+			}
+		}
+	}
+	out := prefix + "/" + strings.Join(segs, "/")
+	if queryPart != "" {
+		frag := ""
+		if fIdx := strings.IndexByte(queryPart, '#'); fIdx >= 0 {
+			frag = queryPart[fIdx:]
+			queryPart = queryPart[:fIdx]
+		}
+		pairs := strings.Split(queryPart, "&")
+		for i, kv := range pairs {
+			prefixAmp := ""
+			bodyKV := kv
+			if strings.HasPrefix(bodyKV, "amp;") {
+				prefixAmp = "amp;"
+				bodyKV = strings.TrimPrefix(bodyKV, "amp;")
+			}
+			k, v, ok := strings.Cut(bodyKV, "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "10":
+				pairs[i] = prefixAmp + k + "=" + detTag("lot:"+v, "LOT")
+				changed = true
+			case "21":
+				pairs[i] = prefixAmp + k + "=" + detTag("ser:"+v, "SN")
+				changed = true
+			case "254":
+				if v != "" && v != "0" {
+					pairs[i] = prefixAmp + k + "=" + detTag("ext:"+v, "EXT")
+					changed = true
+				}
+			}
+		}
+		out += "?" + strings.Join(pairs, "&") + frag
+	}
+	if changed {
+		*count++
+	}
+	return out
+}
 
 func detDigits(seed string, n int) string {
 	sum := sha256.Sum256([]byte("epcislint-redact-v1:" + seed))
@@ -66,7 +171,11 @@ func Redact(raw string) Result {
 		sub := reSGLN.FindStringSubmatch(m)
 		gcp := detDigits("gcp:"+sub[1], len(sub[1]))
 		loc := detDigits("loc:"+sub[2], len(sub[2]))
-		return "urn:epc:id:sgln:" + gcp + "." + loc + "." + sub[3]
+		ext := sub[3]
+		if ext != "0" {
+			ext = detTag("ext:"+ext, "EXT")
+		}
+		return "urn:epc:id:sgln:" + gcp + "." + loc + "." + ext
 	})
 	s = reLGTIN.ReplaceAllStringFunc(s, func(m string) string {
 		count++
@@ -75,19 +184,22 @@ func Redact(raw string) Result {
 		item := sub[2][:1] + detDigits("item:"+sub[2][1:], len(sub[2])-1)
 		return "urn:epc:class:lgtin:" + gcp + "." + item + "." + detTag("lot:"+sub[3], "LOT")
 	})
-	s = reDL01.ReplaceAllStringFunc(s, func(m string) string {
+	s = reDL.ReplaceAllStringFunc(s, func(m string) string {
+		return redactDigitalLink(m, &count)
+	})
+	s = reSBDHId.ReplaceAllStringFunc(s, func(m string) string {
 		count++
-		sub := reDL01.FindStringSubmatch(m)
-		body := sub[1][:1] + detDigits("gtin:"+sub[1][1:13], 12)
-		cd, _ := gs1.ComputeMod10(body)
-		out := "https://id.gs1.org/01/" + body + string(cd)
-		if sub[2] != "" {
-			out += "/10/" + detTag("lot:"+sub[2], "LOT")
+		sub := reSBDHId.FindStringSubmatch(m)
+		val := strings.TrimSpace(sub[2])
+		if len(val) == 13 && isAllDigits(val) {
+			return sub[1] + redactGLN13(val) + sub[3]
 		}
-		if sub[3] != "" {
-			out += "/21/" + detTag("ser:"+sub[3], "SN")
-		}
-		return out
+		return sub[1] + detTag("partyid:"+val, "ID-") + sub[3]
+	})
+	s = rePartyJ.ReplaceAllStringFunc(s, func(m string) string {
+		count++
+		sub := rePartyJ.FindStringSubmatch(m)
+		return sub[1] + redactGLN13(sub[2]) + sub[3]
 	})
 	s = reLot.ReplaceAllStringFunc(s, func(m string) string {
 		count++
@@ -109,10 +221,27 @@ func Redact(raw string) Result {
 		sub := reTxJ.FindStringSubmatch(m)
 		return sub[1] + detTag("tx:"+sub[2], "TX") + sub[3]
 	})
-	s = reName.ReplaceAllStringFunc(s, func(m string) string {
+	s = reAttrXML.ReplaceAllStringFunc(s, func(m string) string {
 		count++
-		sub := reName.FindStringSubmatch(m)
+		sub := reAttrXML.FindStringSubmatch(m)
+		return sub[1] + detTag("party:"+sub[2], "PARTY-") + sub[3]
+	})
+	s = reAttrJSON.ReplaceAllStringFunc(s, func(m string) string {
+		count++
+		sub := reAttrJSON.FindStringSubmatch(m)
 		return sub[1] + detTag("party:"+sub[2], "PARTY-") + sub[3]
 	})
 	return Result{Redacted: s, Count: count}
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

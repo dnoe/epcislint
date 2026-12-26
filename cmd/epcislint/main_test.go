@@ -43,10 +43,21 @@ func TestCLISubcommandsAndMCP(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"epcislint_explain","arguments":{"query":"packing"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"epcislint_decode","arguments":{"value":"]Q3010030001234567121SNQR1"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"epcislint_decode","arguments":{"value":"00300012345671","gcp_len":6}}}`,
 	}, "\n") + "\n"
 	out.Reset()
 	code = run([]string{"mcp"}, strings.NewReader(mcpIn), &out, &errBuf)
 	if code != 0 || !strings.Contains(out.String(), "epcislint_check") || !strings.Contains(out.String(), "packing") {
 		t.Fatalf("mcp failed code=%d out=%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "GS1 QR Code") {
+		t.Fatalf("expected ]Q3 QR symbology in MCP decode output: %s", out.String())
+	}
+	if !strings.Contains(out.String(), `\"check_digit\": \"1\"`) {
+		t.Fatalf("expected check_digit string \"1\" in MCP decode output: %s", out.String())
+	}
+	if !strings.Contains(out.String(), `\"company_prefix\": \"030001\"`) {
+		t.Fatalf("expected gcp_len=6 company_prefix in MCP decode output: %s", out.String())
 	}
 }

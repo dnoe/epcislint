@@ -175,3 +175,143 @@ func TestAggregationFaults(t *testing.T) {
 		t.Fatalf("expected ERR_AGG_UNCOMMISSIONED_CHILD, got %+v", tree.Findings)
 	}
 }
+
+func TestRoundTripDSCSAAndFSMA204AndAllFields(t *testing.T) {
+	// 1. DSCSA 1.2 XML -> 2.0 JSON-LD -> 2.0 XML -> Audit with 0 errors
+	d1, err := Parse([]byte(sampleValidDSCSA12XML))
+	if err != nil {
+		t.Fatalf("parse DSCSA 1.2: %v", err)
+	}
+	j2, err := Convert(d1, FormatEPCIS20JSONLD, IDModeDigitalLink)
+	if err != nil {
+		t.Fatalf("convert DSCSA 2.0 JSON-LD: %v", err)
+	}
+	d2, err := Parse(j2)
+	if err != nil {
+		t.Fatalf("re-parse DSCSA 2.0 JSON-LD: %v", err)
+	}
+	if !d2.HasDSCSAStmt {
+		t.Fatalf("DSCSA transactionStatement lost in JSON-LD round-trip")
+	}
+	x2, err := Convert(d2, FormatEPCIS20XML, IDModeURN)
+	if err != nil {
+		t.Fatalf("convert DSCSA 2.0 XML: %v", err)
+	}
+	d3, err := Parse(x2)
+	if err != nil {
+		t.Fatalf("re-parse DSCSA 2.0 XML: %v", err)
+	}
+	if !d3.HasDSCSAStmt {
+		t.Fatalf("DSCSA transactionStatement lost in 2.0 XML round-trip")
+	}
+	if rep := Audit(d3, "dscsa"); !rep.OK || rep.ErrorCount != 0 {
+		t.Fatalf("DSCSA round-trip audit failed: %+v", rep)
+	}
+
+	// 2. FSMA 204 Transform + RecordTime + PersistentDisposition + ErrorDeclaration + ILMD.Extra
+	fsma := `{
+		"@context": ["https://ref.gs1.org/standards/epcis/2.0.0/epcis-context.jsonld"],
+		"type": "EPCISDocument",
+		"schemaVersion": "2.0",
+		"epcisBody": {"eventList": [{
+			"type": "TransformationEvent",
+			"eventTime": "2026-12-01T09:00:00Z",
+			"recordTime": "2026-12-01T09:01:00Z",
+			"eventTimeZoneOffset": "-05:00",
+			"bizStep": "transforming",
+			"transformationID": "urn:uuid:11111111-2222-3333-4444-555555555555",
+			"persistentDisposition": {"add": ["active"], "set": ["in_progress"], "unset": ["reserved"]},
+			"errorDeclaration": {"declarationTime": "2026-12-02T00:00:00Z", "reason": "did_not_occur", "correctiveEventIDs": ["ev-fix-1"]},
+			"inputQuantityList": [{"epcClass": "urn:epc:class:lgtin:0614141.012345.FARM-LOT-7", "quantity": 100.5, "uom": "KGM"}],
+			"outputQuantityList": [{"epcClass": "urn:epc:class:lgtin:0614141.099999.BAG-LOT-9", "quantity": 200, "uom": "EA"}],
+			"ilmd": {"cbvmda:lotNumber": "TLOT1", "farmCode": "FC-42"}
+		}]}
+	}`
+	fd1, err := Parse([]byte(fsma))
+	if err != nil {
+		t.Fatalf("parse fsma: %v", err)
+	}
+	fxml, err := Convert(fd1, FormatEPCIS20XML, IDModeURN)
+	if err != nil {
+		t.Fatalf("convert fsma xml: %v", err)
+	}
+	fd2, err := Parse(fxml)
+	if err != nil {
+		t.Fatalf("re-parse fsma xml: %v", err)
+	}
+	if rep := Audit(fd2, "fsma204"); !rep.OK || rep.ErrorCount != 0 {
+		t.Fatalf("FSMA 204 XML round-trip audit failed: %+v\nxml:\n%s", rep, string(fxml))
+	}
+	ev := fd2.Events[0]
+	if ev.RecordTime != "2026-12-01T09:01:00Z" || ev.TransformationID == "" ||
+		len(ev.PersistentDisposition["unset"]) != 1 || ev.ErrorDeclaration == nil ||
+		len(ev.ErrorDeclaration.CorrectiveIDs) != 1 || ev.ILMD == nil || ev.ILMD.Extra["farmCode"] != "FC-42" {
+		t.Fatalf("lost fields in XML round-trip: %+v", ev)
+	}
+
+	// 3. Bad Mod-10 check digit must NOT be laundered by Convert(..., IDModeURN)
+	badCD := `{"@context":["https://ref.gs1.org/standards/epcis/2.0.0/epcis-context.jsonld"],"type":"EPCISDocument","schemaVersion":"2.0","epcisBody":{"eventList":[{"type":"ObjectEvent","eventTime":"2026-12-01T08:00:00Z","eventTimeZoneOffset":"-05:00","epcList":["https://id.gs1.org/01/00300012345670/21/BAD"],"action":"ADD","bizStep":"commissioning"}]}}`
+	bd, err := Parse([]byte(badCD))
+	if err != nil {
+		t.Fatalf("parse badCD: %v", err)
+	}
+	convBad, err := Convert(bd, FormatEPCIS20JSONLD, IDModeURN)
+	if err != nil {
+		t.Fatalf("convert badCD: %v", err)
+	}
+	if !strings.Contains(string(convBad), "https://id.gs1.org/01/00300012345670/21/BAD") {
+		t.Fatalf("bad check digit was laundered during Convert: %s", string(convBad))
+	}
+}
+
+func TestEmptySBDHAuditListsAndBadQtyDecimal(t *testing.T) {
+	emptySBDH := `<?xml version="1.0"?><epcis:EPCISDocument xmlns:epcis="urn:epcglobal:epcis:xsd:1" xmlns:sbdh="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader" schemaVersion="1.2"><EPCISHeader><sbdh:StandardBusinessDocumentHeader/></EPCISHeader><EPCISBody><EventList/></EPCISBody></epcis:EPCISDocument>`
+	doc, err := Parse([]byte(emptySBDH))
+	if err != nil {
+		t.Fatalf("parse emptySBDH: %v", err)
+	}
+	if doc.HasSBDH {
+		t.Fatalf("empty StandardBusinessDocumentHeader must not set HasSBDH=true")
+	}
+
+	badLists := `{"@context":["https://ref.gs1.org/standards/epcis/2.0.0/epcis-context.jsonld"],"type":"EPCISDocument","schemaVersion":"2.0","sender":"0614141000019","epcisBody":{"eventList":[{"type":"TransformationEvent","eventTime":"2026-12-01T08:00:00Z","eventTimeZoneOffset":"-05:00","inputEPCList":["not-an-epc"],"outputEPCList":["https://id.gs1.org/01/00300012345670/21/X"],"inputQuantityList":[{"epcClass":"bad-class","quantity":1,"uom":"EA"}]}]}}`
+	bd, err := Parse([]byte(badLists))
+	if err != nil {
+		t.Fatalf("parse badLists: %v", err)
+	}
+	rep := Audit(bd, "standard")
+	seen := map[string]bool{}
+	for _, f := range rep.Findings {
+		seen[f.Field] = true
+	}
+	for _, field := range []string{"sbdh.sender", "inputEPCList", "outputEPCList", "inputQuantityList"} {
+		if !seen[field] {
+			t.Errorf("expected audit finding on field %q, got %+v", field, rep.Findings)
+		}
+	}
+
+	badQty := `{"@context":["https://ref.gs1.org/standards/epcis/2.0.0/epcis-context.jsonld"],"type":"EPCISDocument","schemaVersion":"2.0","epcisBody":{"eventList":[{"type":"TransformationEvent","eventTime":"2026-12-01T08:00:00Z","eventTimeZoneOffset":"-05:00","inputQuantityList":[{"epcClass":"urn:epc:class:lgtin:0614141.012345.L1","quantity":"not-a-number","uom":"EA"}]}]}}`
+	if _, err := Parse([]byte(badQty)); err == nil {
+		t.Fatalf("expected error on invalid JSON-LD quantity decimal")
+	}
+}
+
+func TestVerifyAggregationOutOfOrderAndCanonicalIDs(t *testing.T) {
+	// Valid shipment where packing (09:00) appears BEFORE commissioning (08:00) and mixes URN + Digital Link.
+	outOfOrder := `{"@context":["https://ref.gs1.org/standards/epcis/2.0.0/epcis-context.jsonld"],"type":"EPCISDocument","schemaVersion":"2.0","epcisBody":{"eventList":[
+		{"type":"AggregationEvent","eventTime":"2026-12-01T09:00:00Z","eventTimeZoneOffset":"-05:00","parentID":"https://id.gs1.org/00/106141412345678908","childEPCs":["https://id.gs1.org/01/00300012345671/21/SN42"],"action":"ADD","bizStep":"packing","disposition":"in_progress"},
+		{"type":"ObjectEvent","eventTime":"2026-12-01T08:00:00Z","eventTimeZoneOffset":"-05:00","epcList":["urn:epc:id:sgtin:0300012.034567.SN42"],"action":"ADD","bizStep":"commissioning","ilmd":{"cbvmda:lotNumber":"L1","cbvmda:itemExpirationDate":"2028-01-01"}},
+		{"type":"ObjectEvent","eventTime":"2026-12-01T10:00:00Z","eventTimeZoneOffset":"-05:00","epcList":["urn:epc:id:sscc:0614141.1234567890"],"action":"OBSERVE","bizStep":"shipping"}
+	]}}`
+	doc, err := Parse([]byte(outOfOrder))
+	if err != nil {
+		t.Fatalf("parse outOfOrder: %v", err)
+	}
+	tree := VerifyAggregation(doc)
+	if !tree.OK || len(tree.Findings) != 0 {
+		t.Fatalf("expected valid tree for out-of-order mixed URN/DL doc, got %+v", tree)
+	}
+	if tree.TotalPallets != 1 || tree.TotalItems != 1 {
+		t.Fatalf("expected 1 pallet & 1 item after canonicalization, got %+v", tree)
+	}
+}

@@ -15,7 +15,7 @@ import (
 	"github.com/dnoe/epcislint/pkg/redact"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -74,10 +74,23 @@ Usage:
 }
 
 func readInput(paths []string, stdin io.Reader) ([]byte, error) {
-	if len(paths) == 0 || paths[0] == "-" {
-		return io.ReadAll(io.LimitReader(stdin, epcis.MaxPayloadBytes+1))
+	var r io.Reader = stdin
+	if len(paths) > 0 && paths[0] != "-" {
+		f, err := os.Open(paths[0])
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		r = f
 	}
-	return os.ReadFile(paths[0])
+	raw, err := io.ReadAll(io.LimitReader(r, epcis.MaxPayloadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > epcis.MaxPayloadBytes {
+		return nil, epcis.ErrOversized
+	}
+	return raw, nil
 }
 
 func writeJSON(w io.Writer, v any) {
@@ -215,7 +228,7 @@ func cmdDecode(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	val := fs.Args()[0]
-	if strings.Contains(val, "(") || strings.Contains(val, "\x1d") || strings.HasPrefix(val, "]C1") || strings.HasPrefix(val, "]d2") {
+	if gs1.IsBarcodeInput(val) {
 		res := gs1.ParseBarcode(val)
 		if *asJSON {
 			writeJSON(stdout, res)
@@ -241,7 +254,7 @@ func cmdDecode(args []string, stdout, stderr io.Writer) int {
 	if *asJSON {
 		writeJSON(stdout, id)
 	} else {
-		fmt.Fprintf(stdout, "Type:         %s\nPrimaryKey:   %s (AI %s)\nCheckDigitOK: %v (expected %c)\nURN:          %s\nDigitalLink:  %s\n",
+		fmt.Fprintf(stdout, "Type:         %s\nPrimaryKey:   %s (AI %s)\nCheckDigitOK: %v (expected %s)\nURN:          %s\nDigitalLink:  %s\n",
 			id.Type, id.PrimaryKey, id.PrimaryAI, id.CheckDigitOK, id.CheckDigit, id.URN, id.DigitalLink)
 	}
 	if !id.CheckDigitOK {
@@ -319,7 +332,7 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 // cmdMCP implements a minimal pure-stdlib stdio JSON-RPC 2.0 MCP server.
 func cmdMCP(stdin io.Reader, stdout io.Writer) int {
 	sc := bufio.NewScanner(stdin)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	sc.Buffer(make([]byte, 64*1024), 20*1024*1024)
 	enc := json.NewEncoder(stdout)
 	enc.SetEscapeHTML(false)
 
@@ -398,7 +411,9 @@ func cmdMCP(stdin io.Reader, stdout io.Writer) int {
 				Name      string         `json:"name"`
 				Arguments map[string]any `json:"arguments"`
 			}
-			_ = json.Unmarshal(req.Params, &p)
+			pDec := json.NewDecoder(strings.NewReader(string(req.Params)))
+			pDec.UseNumber()
+			_ = pDec.Decode(&p)
 			text, isErr := callMCPTool(p.Name, p.Arguments)
 			respond(map[string]any{
 				"content": []map[string]any{{"type": "text", "text": text}},
@@ -457,11 +472,26 @@ func callMCPTool(name string, args map[string]any) (string, bool) {
 		return string(b), false
 	case "epcislint_decode":
 		v := str("value")
-		if strings.Contains(v, "(") || strings.Contains(v, "\x1d") {
+		if gs1.IsBarcodeInput(v) {
 			b, _ := json.MarshalIndent(gs1.ParseBarcode(v), "", "  ")
 			return string(b), false
 		}
-		id, err := gs1.ParseIdentifier(v, 7)
+		gcpLen := 7
+		switch rawLen := args["gcp_len"].(type) {
+		case json.Number:
+			if n, err := rawLen.Int64(); err == nil && n > 0 {
+				gcpLen = int(n)
+			}
+		case int:
+			if rawLen > 0 {
+				gcpLen = rawLen
+			}
+		case int64:
+			if rawLen > 0 {
+				gcpLen = int(rawLen)
+			}
+		}
+		id, err := gs1.ParseIdentifier(v, gcpLen)
 		if err != nil {
 			return err.Error(), true
 		}

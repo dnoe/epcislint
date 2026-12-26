@@ -34,3 +34,37 @@ func TestRedactDeterministicAndPreservesMod10(t *testing.T) {
 		t.Fatalf("redacted GTIN %s lost Mod-10 validity", gtin)
 	}
 }
+
+func TestRedactAllIdentifiersAndDigitalLinkVariants(t *testing.T) {
+	in := `<sbdh:Identifier Authority="GS1">0614141000012</sbdh:Identifier>
+{"sender":"0614141000012","receiver":"0614141000029","attribute":"Secret Warehouse LLC"}
+<epc>https://id.gs1.org/00/106141410000000019</epc>
+<epc>https://id.gs1.org/414/0614141000012/254/DOCK99</epc>
+<epc>https://id.gs1.org/01/00300012345671/21/SER987/10/LOTXYZ</epc>
+<epc>https://id.gs1.org/01/00300012345671?10=QLOT42&amp;21=QSER42</epc>
+<epc>urn:epc:id:sgln:0614141.00001.SITE7</epc>`
+
+	r := Redact(in)
+	for _, secret := range []string{"0614141000012", "0614141000029", "Secret Warehouse LLC", "106141410000000019", "DOCK99", "SER987", "LOTXYZ", "QLOT42", "QSER42", "SITE7"} {
+		if strings.Contains(r.Redacted, secret) {
+			t.Errorf("secret %q leaked in redacted output:\n%s", secret, r.Redacted)
+		}
+	}
+	// Check redacted SSCC-18 and GLN-13 preserve Mod-10
+	if idx := strings.Index(r.Redacted, "/00/"); idx >= 0 {
+		sscc := r.Redacted[idx+4 : idx+22]
+		if ok, _, _ := gs1.ValidateMod10(sscc); !ok {
+			t.Errorf("redacted SSCC %s lost Mod-10 validity", sscc)
+		}
+	} else {
+		t.Fatal("missing /00/ in redacted output")
+	}
+	if idx := strings.Index(r.Redacted, "/414/"); idx >= 0 {
+		gln := r.Redacted[idx+5 : idx+18]
+		if ok, _, _ := gs1.ValidateMod10(gln); !ok {
+			t.Errorf("redacted GLN %s lost Mod-10 validity", gln)
+		}
+	} else {
+		t.Fatal("missing /414/ in redacted output")
+	}
+}

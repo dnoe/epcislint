@@ -35,6 +35,17 @@ type HierarchyTree struct {
 	Findings        []Finding   `json:"findings,omitempty"`
 }
 
+func canonEPC(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if p, err := gs1.ParseIdentifier(s, 7); err == nil {
+		return fmt.Sprintf("%s:%s:%s:%s", p.PrimaryAI, p.PrimaryKey, p.QualifierAI, p.QualifierVal)
+	}
+	return s
+}
+
 // VerifyAggregation walks EPCIS events chronologically and verifies commissioning, parent-child SSCC->SGTIN
 // hierarchy integrity, duplicate parents, flipped hierarchies, chronology ordering, and orphan shipments.
 func VerifyAggregation(doc *Document) HierarchyTree {
@@ -44,6 +55,7 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 	}
 
 	type epcMeta struct {
+		displayID    string
 		commissioned bool
 		commTime     time.Time
 		hasCommTime  bool
@@ -57,26 +69,27 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 		isSSCC       bool
 	}
 	meta := map[string]*epcMeta{}
-	getMeta := func(id string) *epcMeta {
-		if m, ok := meta[id]; ok {
-			return m
+	getMeta := func(rawID string) (string, *epcMeta) {
+		key := canonEPC(rawID)
+		if m, ok := meta[key]; ok {
+			return key, m
 		}
-		isSSCC := strings.Contains(id, ":sscc:") || strings.Contains(id, "/00/")
-		m := &epcMeta{isSSCC: isSSCC}
-		meta[id] = m
-		return m
+		isSSCC := strings.Contains(rawID, ":sscc:") || strings.Contains(rawID, "/00/") || strings.HasPrefix(key, "00:")
+		m := &epcMeta{displayID: rawID, isSSCC: isSSCC}
+		meta[key] = m
+		return key, m
 	}
-	hasChildren := func(parentID string) bool {
+	hasChildren := func(parentKey string) bool {
 		for _, m := range meta {
-			if m.parent == parentID {
+			if m.parent == parentKey {
 				return true
 			}
 		}
 		return false
 	}
-	isAnc := func(candidateAnc, node string) bool {
+	isAnc := func(candidateAnc, nodeKey string) bool {
 		seen := map[string]bool{}
-		cur := meta[node]
+		cur := meta[nodeKey]
 		for cur != nil && cur.parent != "" {
 			if seen[cur.parent] {
 				return true
@@ -90,18 +103,55 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 		return false
 	}
 
-	for _, ev := range doc.Events {
+	type orderedEvent struct {
+		ev      Event
+		origIdx int
+		t       time.Time
+		hasTime bool
+	}
+	ordered := make([]orderedEvent, len(doc.Events))
+	type commInfo struct {
+		t       time.Time
+		hasTime bool
+	}
+	earliestComm := map[string]commInfo{}
+	for i, ev := range doc.Events {
 		evTime, hasTime := parseEventTime(ev.EventTime)
+		ordered[i] = orderedEvent{ev: ev, origIdx: i, t: evTime, hasTime: hasTime}
+		if ev.Type == "ObjectEvent" && ev.Action == "ADD" && dict.NormalizeBizStep(ev.BizStep) == "commissioning" {
+			for _, id := range ev.EPCList {
+				ck := canonEPC(id)
+				prev, exists := earliestComm[ck]
+				if !exists || (hasTime && (!prev.hasTime || evTime.Before(prev.t))) {
+					earliestComm[ck] = commInfo{t: evTime, hasTime: hasTime}
+				}
+			}
+		}
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].hasTime != ordered[j].hasTime {
+			return ordered[i].hasTime
+		}
+		if ordered[i].hasTime && !ordered[i].t.Equal(ordered[j].t) {
+			return ordered[i].t.Before(ordered[j].t)
+		}
+		return ordered[i].origIdx < ordered[j].origIdx
+	})
+
+	for _, oe := range ordered {
+		ev := oe.ev
+		evTime := oe.t
+		hasTime := oe.hasTime
 		bs := dict.NormalizeBizStep(ev.BizStep)
 
 		switch ev.Type {
 		case "ObjectEvent":
 			if ev.Action == "ADD" && bs == "commissioning" {
 				for _, id := range ev.EPCList {
-					m := getMeta(id)
+					_, m := getMeta(id)
 					m.commissioned = true
 					m.lastBizStep = bs
-					if hasTime {
+					if hasTime && (!m.hasCommTime || evTime.Before(m.commTime)) {
 						m.commTime = evTime
 						m.hasCommTime = true
 					}
@@ -116,20 +166,31 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 				}
 			} else if bs == "shipping" {
 				for _, id := range ev.EPCList {
-					m := getMeta(id)
+					key, m := getMeta(id)
 					m.shipped = true
 					m.lastBizStep = bs
-					if !m.commissioned && !hasChildren(id) {
-						out.Findings = append(out.Findings, Finding{
-							Severity:    "warning",
-							Code:        "ERR_AGG_ORPHAN_SHIPMENT",
-							EventIndex:  ev.Index,
-							Field:       "epcList",
-							Message:     fmt.Sprintf("Shipping event references %s with no prior commissioning or packing event in document", id),
-							Remediation: "Include commissioning/aggregation events or verify prior master batch.",
-						})
-					}
-					if m.hasCommTime && hasTime && evTime.Before(m.commTime) {
+					if !m.commissioned {
+						if ec, hasFutureComm := earliestComm[key]; hasFutureComm && ec.hasTime && hasTime && evTime.Before(ec.t) {
+							out.OK = false
+							out.Findings = append(out.Findings, Finding{
+								Severity:    "error",
+								Code:        "ERR_AGG_CHRONOLOGY_VIOLATION",
+								EventIndex:  ev.Index,
+								Field:       "eventTime",
+								Message:     fmt.Sprintf("Shipping timestamp (%s) precedes commissioning of %s (%s)", ev.EventTime, id, ec.t.UTC().Format(time.RFC3339)),
+								Remediation: "Fix NTP clock skew and ensure Commissioning <= Packing <= Shipping.",
+							})
+						} else if !hasChildren(key) {
+							out.Findings = append(out.Findings, Finding{
+								Severity:    "warning",
+								Code:        "ERR_AGG_ORPHAN_SHIPMENT",
+								EventIndex:  ev.Index,
+								Field:       "epcList",
+								Message:     fmt.Sprintf("Shipping event references %s with no prior commissioning or packing event in document", id),
+								Remediation: "Include commissioning/aggregation events or verify prior master batch.",
+							})
+						}
+					} else if m.hasCommTime && hasTime && evTime.Before(m.commTime) {
 						out.OK = false
 						out.Findings = append(out.Findings, Finding{
 							Severity:    "error",
@@ -143,13 +204,13 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 				}
 			} else if bs == "receiving" {
 				for _, id := range ev.EPCList {
-					m := getMeta(id)
+					_, m := getMeta(id)
 					m.received = true
 					m.lastBizStep = bs
 				}
 			} else {
 				for _, id := range ev.EPCList {
-					m := getMeta(id)
+					_, m := getMeta(id)
 					if bs != "" {
 						m.lastBizStep = bs
 					}
@@ -160,7 +221,7 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 			if ev.ParentID == "" {
 				continue
 			}
-			pm := getMeta(ev.ParentID)
+			pKey, pm := getMeta(ev.ParentID)
 			pm.isContainer = true
 			if bs != "" {
 				pm.lastBizStep = bs
@@ -168,7 +229,7 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 
 			if ev.Action == "ADD" {
 				for _, cid := range ev.ChildEPCs {
-					cm := getMeta(cid)
+					cKey, cm := getMeta(cid)
 					// Flipped hierarchy: SSCC placed inside non-SSCC SGTIN parent, or direct cycle.
 					if cm.isSSCC && !pm.isSSCC {
 						out.OK = false
@@ -181,7 +242,7 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 							Remediation: "Put SSCC container in parentID and subordinate cases/items in childEPCs.",
 						})
 					}
-					if cid == ev.ParentID || isAnc(cid, ev.ParentID) {
+					if cKey == pKey || isAnc(cKey, pKey) {
 						out.OK = false
 						out.Findings = append(out.Findings, Finding{
 							Severity:    "error",
@@ -193,14 +254,18 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 						})
 						continue
 					}
-					if cm.parent != "" && cm.parent != ev.ParentID {
+					if cm.parent != "" && cm.parent != pKey {
 						out.OK = false
+						prevParent := cm.parent
+						if prevMeta, ok := meta[cm.parent]; ok {
+							prevParent = prevMeta.displayID
+						}
 						out.Findings = append(out.Findings, Finding{
 							Severity:    "error",
 							Code:        "ERR_AGG_DUPLICATE_PARENT",
 							EventIndex:  ev.Index,
 							Field:       "childEPCs",
-							Message:     fmt.Sprintf("Child %s is already aggregated under parent %s (attempted re-parent to %s without DELETE)", cid, cm.parent, ev.ParentID),
+							Message:     fmt.Sprintf("Child %s is already aggregated under parent %s (attempted re-parent to %s without DELETE)", cid, prevParent, ev.ParentID),
 							Remediation: "Emit an AggregationEvent action=DELETE (bizStep=unpacking) on the previous parent first.",
 						})
 					}
@@ -214,8 +279,17 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 							Message:     fmt.Sprintf("Child EPC %s packed into %s without prior commissioning event", cid, ev.ParentID),
 							Remediation: "Emit ObjectEvent action=ADD bizStep=commissioning before AggregationEvent.",
 						})
-					}
-					if cm.hasCommTime && hasTime && evTime.Before(cm.commTime) {
+						if ec, hasFutureComm := earliestComm[cKey]; hasFutureComm && ec.hasTime && hasTime && evTime.Before(ec.t) {
+							out.Findings = append(out.Findings, Finding{
+								Severity:    "error",
+								Code:        "ERR_AGG_CHRONOLOGY_VIOLATION",
+								EventIndex:  ev.Index,
+								Field:       "eventTime",
+								Message:     fmt.Sprintf("Packing event (%s) precedes commissioning of %s (%s)", ev.EventTime, cid, ec.t.UTC().Format(time.RFC3339)),
+								Remediation: "Verify event timestamps satisfy Commissioning <= Packing.",
+							})
+						}
+					} else if cm.hasCommTime && hasTime && evTime.Before(cm.commTime) {
 						out.OK = false
 						out.Findings = append(out.Findings, Finding{
 							Severity:    "error",
@@ -226,15 +300,15 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 							Remediation: "Verify event timestamps satisfy Commissioning <= Packing.",
 						})
 					}
-					cm.parent = ev.ParentID
+					cm.parent = pKey
 					if bs != "" {
 						cm.lastBizStep = bs
 					}
 				}
 			} else if ev.Action == "DELETE" {
 				for _, cid := range ev.ChildEPCs {
-					cm := getMeta(cid)
-					if cm.parent == ev.ParentID {
+					_, cm := getMeta(cid)
+					if cm.parent == pKey {
 						cm.parent = ""
 					}
 					if bs != "" {
@@ -247,13 +321,14 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 
 	// Build tree nodes deterministically.
 	nodeMap := make(map[string]*TreeNode, len(meta))
-	ids := make([]string, 0, len(meta))
-	for id := range meta {
-		ids = append(ids, id)
+	keys := make([]string, 0, len(meta))
+	for k := range meta {
+		keys = append(keys, k)
 	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		m := meta[id]
+	sort.Strings(keys)
+	for _, k := range keys {
+		m := meta[k]
+		id := m.displayID
 		t := "item"
 		if m.isSSCC {
 			t = "sscc"
@@ -273,7 +348,7 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 		} else if !m.isContainer {
 			out.TotalItems++
 		}
-		nodeMap[id] = &TreeNode{
+		nodeMap[k] = &TreeNode{
 			ID:             id,
 			Type:           t,
 			Commissioned:   m.commissioned,
@@ -284,10 +359,10 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 			LastBizStep:    m.lastBizStep,
 		}
 	}
-	for _, id := range ids {
-		m := meta[id]
-		n := nodeMap[id]
-		if m.parent != "" && nodeMap[m.parent] != nil && m.parent != id {
+	for _, k := range keys {
+		m := meta[k]
+		n := nodeMap[k]
+		if m.parent != "" && nodeMap[m.parent] != nil && m.parent != k {
 			nodeMap[m.parent].Children = append(nodeMap[m.parent].Children, n)
 		} else {
 			out.Roots = append(out.Roots, n)
