@@ -1,0 +1,26 @@
+{
+  "@context": [
+    "https://ref.gs1.org/standards/epcis/2.0.0/epcis-context.jsonld"
+  ],
+  "type": "EPCISDocument",
+  "schemaVersion": "2.0",
+  "creationDate": "2026-12-01T10:00:00Z",
+  "epcisBody": {
+    "eventList": [
+      {
+        "type": "ObjectEvent",
+        "eventTime": "2026-12-01T08:00:00Z",
+        "eventTimeZoneOffset": "-05:00",
+        "epcList": [
+          "https://id.gs1.org/01/00300012345671/21/SN2001"
+        ],
+        "action": "ADD",
+        "bizStep": "commissioning",
+        "ilmd": {
+          "cbvmda:lotNumber": "L20",
+          "cbvmda:itemExpirationDate": "2028-12-31"
+        }
+      }
+    ]
+  }
+}

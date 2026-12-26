@@ -1,0 +1,8 @@
+<?xml version="1.0"?><epcis:EPCISDocument xmlns:epcis="urn:epcglobal:epcis:xsd:1" schemaVersion="1.2">
+  <EPCISHeader><extension><EPCISMasterData><VocabularyList><Vocabulary type="urn:epcglobal:epcis:vtype:Location"><VocabularyElementList>
+    <VocabularyElement id="urn:epc:id:sgln:0614141.00001.0"/>
+  </VocabularyElementList></Vocabulary></VocabularyList></EPCISMasterData></extension></EPCISHeader>
+  <EPCISBody><EventList><ObjectEvent><eventTime>2026-12-01T10:00:00Z</eventTime><eventTimeZoneOffset>-05:00</eventTimeZoneOffset>
+    <epcList><epc>urn:epc:id:sgtin:0300012.034567.SN1</epc></epcList><action>OBSERVE</action><bizStep>shipping</bizStep>
+    <bizLocation><id>urn:epc:id:sgln:9999999.00001.0</id></bizLocation>
+  </ObjectEvent></EventList></EPCISBody></epcis:EPCISDocument>

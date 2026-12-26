@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<epcis:EPCISDocument xmlns:epcis="urn:epcglobal:epcis:xsd:1" xmlns:sbdh="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader" xmlns:cbvmda="urn:epcglobal:cbv:mda" schemaVersion="1.2" creationDate="2026-12-01T10:00:00Z">
+  <EPCISHeader><sbdh:StandardBusinessDocumentHeader><sbdh:HeaderVersion>1.0</sbdh:HeaderVersion>
+    <sbdh:Sender><sbdh:Identifier Authority="GS1">0614141000012</sbdh:Identifier></sbdh:Sender>
+    <sbdh:Receiver><sbdh:Identifier Authority="GS1">0614141000029</sbdh:Identifier></sbdh:Receiver>
+    <sbdh:DocumentIdentification><sbdh:InstanceIdentifier>DOC-01</sbdh:InstanceIdentifier></sbdh:DocumentIdentification>
+  </sbdh:StandardBusinessDocumentHeader><extension><EPCISMasterData><VocabularyList>
+    <Vocabulary type="urn:epcglobal:epcis:vtype:Location"><VocabularyElementList>
+      <VocabularyElement id="urn:epc:id:sgln:0614141.00001.0"><attribute id="urn:epcglobal:cbv:mda#name">Acme Pharma</attribute></VocabularyElement>
+      <VocabularyElement id="urn:epc:id:sgln:0614141.00002.0"><attribute id="urn:epcglobal:cbv:mda#name">Apex DC</attribute></VocabularyElement>
+    </VocabularyElementList></Vocabulary></VocabularyList></EPCISMasterData></extension></EPCISHeader>
+  <EPCISBody><EventList>
+    <ObjectEvent><eventTime>2026-12-01T08:00:00Z</eventTime><eventTimeZoneOffset>-05:00</eventTimeZoneOffset>
+      <epcList><epc>urn:epc:id:sgtin:0300012.034567.SN1001</epc></epcList><action>ADD</action>
+      <bizStep>urn:epcglobal:cbv:bizstep:commissioning</bizStep><disposition>urn:epcglobal:cbv:disp:active</disposition>
+      <bizLocation><id>urn:epc:id:sgln:0614141.00001.0</id></bizLocation>
+      <extension><ilmd><cbvmda:lotNumber>LOT2026A</cbvmda:lotNumber><cbvmda:itemExpirationDate>2028-06-30</cbvmda:itemExpirationDate></ilmd></extension>
+    </ObjectEvent>
+    <AggregationEvent><eventTime>2026-12-01T09:00:00Z</eventTime><eventTimeZoneOffset>-05:00</eventTimeZoneOffset>
+      <parentID>urn:epc:id:sscc:0614141.1234567890</parentID>
+      <childEPCs><epc>urn:epc:id:sgtin:0300012.034567.SN1001</epc></childEPCs><action>ADD</action>
+      <bizStep>urn:epcglobal:cbv:bizstep:packing</bizStep><disposition>urn:epcglobal:cbv:disp:in_progress</disposition>
+    </AggregationEvent>
+    <ObjectEvent><eventTime>2026-12-01T10:00:00Z</eventTime><eventTimeZoneOffset>-05:00</eventTimeZoneOffset>
+      <epcList><epc>urn:epc:id:sscc:0614141.1234567890</epc></epcList><action>OBSERVE</action>
+      <bizStep>urn:epcglobal:cbv:bizstep:shipping</bizStep><disposition>urn:epcglobal:cbv:disp:in_transit</disposition>
+      <bizTransactionList><bizTransaction type="urn:epcglobal:cbv:btt:po">PO-1</bizTransaction></bizTransactionList>
+      <sourceList><source type="urn:epcglobal:cbv:sdt:owning_party">urn:epc:id:sgln:0614141.00001.0</source></sourceList>
+      <destinationList><destination type="urn:epcglobal:cbv:sdt:owning_party">urn:epc:id:sgln:0614141.00002.0</destination></destinationList>
+      <cbvmda:transactionStatement>DSCSA Confirmed</cbvmda:transactionStatement>
+    </ObjectEvent>
+  </EventList></EPCISBody></epcis:EPCISDocument>

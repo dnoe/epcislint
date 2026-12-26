@@ -1,0 +1,38 @@
+name: "GS1 EPCIS & DSCSA Linter (epcislint)"
+author: "Dan Noé (isomerica labs)"
+description: "100% offline zero-float GS1 EPCIS 1.2/2.0, DSCSA, FSMA 204 & GS1 Digital Link validator with byte-0 XXE and PHI firewalls."
+
+branding:
+  icon: "check-circle"
+  color: "blue"
+
+inputs:
+  file:
+    description: "Path to EPCIS 1.2/2.0 XML or JSON-LD file to validate."
+    required: true
+  profile:
+    description: "Validation profile (standard, dscsa, tracelink, mckesson, cencora, cardinal, fsma204, sunrise2027)."
+    required: false
+    default: "dscsa"
+  strict:
+    description: "Treat warnings as errors."
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run epcislint check
+      shell: bash
+      env:
+        INPUT_FILE: ${{ inputs.file }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        BIN="${RUNNER_TEMP:-/tmp}/epcislint"
+        (cd "$ACTION_PATH" && go build -o "$BIN" ./cmd/epcislint)
+        ARGS=(check --profile "$INPUT_PROFILE")
+        if [ "$INPUT_STRICT" = "true" ]; then ARGS+=(--strict); fi
+        "$BIN" "${ARGS[@]}" "$INPUT_FILE"

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dnoe/epcislint",
+  "title": "epcislint (GS1 EPCIS 1.2/2.0, DSCSA & FSMA 204)",
+  "description": "Zero-float GS1 EPCIS 1.2/2.0, DSCSA, FSMA 204, and GS1 Digital Link validator, converter, aggregation-tree debugger, and MCP server.",
+  "version": "0.1.0",
+  "websiteUrl": "https://epcishook.dev",
+  "repository": {
+    "url": "https://github.com/dnoe/epcislint",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/dnoe/epcislint:0.1.0",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

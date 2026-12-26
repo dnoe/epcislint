@@ -1,0 +1,4 @@
+{
+  "url": "https://github.com/dnoe/epcislint",
+  "description": "Zero-dependency, zero-float pure-Go GS1 EPCIS 1.2/2.0, FDA DSCSA, FSMA 204, and GS1 Digital Link validator, converter, aggregation-tree debugger, and MCP server."
+}
