@@ -12,17 +12,22 @@ import (
 	"github.com/dnoe/epcislint/pkg/dict"
 )
 
-// Parse validates byte-0 firewalls (XXE/DTD/nesting and PHI/HIPAA) and parses EPCIS 1.2 XML, 2.0 XML, or 2.0 JSON-LD.
+// Parse validates byte-0 firewalls (size/encoding/control, XXE/DTD, and PHI/HIPAA) and parses EPCIS 1.2 XML, 2.0 XML, or 2.0 JSON-LD.
 func Parse(raw []byte) (*Document, error) {
-	prolog, err := InspectProlog(raw)
+	trimmed, err := stripBOMAndCheckBytes(raw)
 	if err != nil {
 		return nil, err
 	}
-	if err := EnforceNonPHI(raw); err != nil {
+	if containsXXE(trimmed) {
+		return nil, ErrXXEForbidden
+	}
+	if err := EnforceNonPHI(trimmed); err != nil {
 		return nil, err
 	}
-	trimmed := bytes.TrimPrefix(bytes.TrimSpace(raw), []byte{0xEF, 0xBB, 0xBF})
-	trimmed = bytes.TrimSpace(trimmed)
+	prolog, err := inspectPrologTrimmed(trimmed)
+	if err != nil {
+		return nil, err
+	}
 
 	var doc *Document
 	switch prolog.Format {
@@ -88,9 +93,17 @@ func parseXML(raw []byte, prolog PrologInfo) (*Document, error) {
 			return nil, fmt.Errorf("XML decode error: %w", err)
 		}
 		switch t := tok.(type) {
+		case xml.Directive:
+			dl := bytes.ToLower(t)
+			if bytes.Contains(dl, []byte("doctype")) || bytes.Contains(dl, []byte("entity")) {
+				return nil, ErrXXEForbidden
+			}
 		case xml.StartElement:
 			name := t.Name.Local
 			stack = append(stack, name)
+			if len(stack) > MaxNestingDepth {
+				return nil, ErrDeepNesting
+			}
 			curText.Reset()
 
 			if name == "EPCISDocument" {
@@ -480,8 +493,12 @@ func parseJSONLD(raw []byte) (*Document, error) {
 		if !ok {
 			continue
 		}
+		evType := strField(em, "type")
+		if evType != "" && !isValidEventType(evType) {
+			return nil, fmt.Errorf("invalid EPCIS event type %q", evType)
+		}
 		ev := Event{
-			Type:                strField(em, "type"),
+			Type:                evType,
 			EventID:             strField(em, "eventID"),
 			EventTime:           strField(em, "eventTime"),
 			EventTimeZoneOffset: strField(em, "eventTimeZoneOffset"),

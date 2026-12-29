@@ -69,23 +69,33 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 		isSSCC       bool
 	}
 	meta := map[string]*epcMeta{}
+	childCount := map[string]int{}
+	setParent := func(childKey string, cm *epcMeta, newParent string) {
+		if cm.parent == newParent {
+			return
+		}
+		if cm.parent != "" {
+			if childCount[cm.parent] > 0 {
+				childCount[cm.parent]--
+			}
+		}
+		cm.parent = newParent
+		if newParent != "" {
+			childCount[newParent]++
+		}
+	}
 	getMeta := func(rawID string) (string, *epcMeta) {
 		key := canonEPC(rawID)
 		if m, ok := meta[key]; ok {
 			return key, m
 		}
-		isSSCC := strings.Contains(rawID, ":sscc:") || strings.Contains(rawID, "/00/") || strings.HasPrefix(key, "00:")
+		isSSCC := strings.HasPrefix(key, "00:") || strings.HasPrefix(rawID, "urn:epc:id:sscc:")
 		m := &epcMeta{displayID: rawID, isSSCC: isSSCC}
 		meta[key] = m
 		return key, m
 	}
 	hasChildren := func(parentKey string) bool {
-		for _, m := range meta {
-			if m.parent == parentKey {
-				return true
-			}
-		}
-		return false
+		return childCount[parentKey] > 0
 	}
 	isAnc := func(candidateAnc, nodeKey string) bool {
 		seen := map[string]bool{}
@@ -116,7 +126,7 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 	}
 	earliestComm := map[string]commInfo{}
 	for i, ev := range doc.Events {
-		evTime, hasTime := parseEventTime(ev.EventTime)
+		evTime, hasTime := parseEventTimeWithOffset(ev.EventTime, ev.EventTimeZoneOffset)
 		ordered[i] = orderedEvent{ev: ev, origIdx: i, t: evTime, hasTime: hasTime}
 		if ev.Type == "ObjectEvent" && ev.Action == "ADD" && dict.NormalizeBizStep(ev.BizStep) == "commissioning" {
 			for _, id := range ev.EPCList {
@@ -217,7 +227,7 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 				}
 			}
 
-		case "AggregationEvent":
+		case "AggregationEvent", "AssociationEvent":
 			if ev.ParentID == "" {
 				continue
 			}
@@ -300,16 +310,41 @@ func VerifyAggregation(doc *Document) HierarchyTree {
 							Remediation: "Verify event timestamps satisfy Commissioning <= Packing.",
 						})
 					}
-					cm.parent = pKey
+					setParent(cKey, cm, pKey)
+					if bs != "" {
+						cm.lastBizStep = bs
+					}
+				}
+				for _, q := range ev.ChildQuantityList {
+					if q.EPCClass == "" {
+						continue
+					}
+					cKey, cm := getMeta(q.EPCClass)
+					if cKey == pKey || isAnc(cKey, pKey) {
+						continue
+					}
+					setParent(cKey, cm, pKey)
 					if bs != "" {
 						cm.lastBizStep = bs
 					}
 				}
 			} else if ev.Action == "DELETE" {
 				for _, cid := range ev.ChildEPCs {
-					_, cm := getMeta(cid)
+					cKey, cm := getMeta(cid)
 					if cm.parent == pKey {
-						cm.parent = ""
+						setParent(cKey, cm, "")
+					}
+					if bs != "" {
+						cm.lastBizStep = bs
+					}
+				}
+				for _, q := range ev.ChildQuantityList {
+					if q.EPCClass == "" {
+						continue
+					}
+					cKey, cm := getMeta(q.EPCClass)
+					if cm.parent == pKey {
+						setParent(cKey, cm, "")
 					}
 					if bs != "" {
 						cm.lastBizStep = bs
@@ -408,12 +443,25 @@ func ReconcileASN(tree HierarchyTree, expectedByGTIN map[string]int) []Finding {
 	return findings
 }
 
-func parseEventTime(raw string) (time.Time, bool) {
+func parseEventTimeWithOffset(raw, tzOffset string) (time.Time, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}, false
 	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05"} {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, true
+		}
+	}
+	tzOffset = strings.TrimSpace(tzOffset)
+	if reTZOffset.MatchString(tzOffset) {
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+			if t, err := time.Parse(layout, raw+tzOffset); err == nil {
+				return t, true
+			}
+		}
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05.999999999", "2006-01-02T15:04:05"} {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return t, true
 		}

@@ -98,20 +98,22 @@ func ParseBarcode(raw string) BarcodeResult {
 		s = s[3:]
 	}
 
-	if strings.Contains(s, "(") && strings.Contains(s, ")") {
+	if strings.HasPrefix(s, "(") {
 		parseParenthesizedBarcode(s, &res)
 	} else {
 		parseFNC1Barcode(s, &res)
 	}
 
-	// Build Digital Link URI if primary key is present
+	// Build Digital Link URI if primary key is present and passed Mod-10 check digit validation.
 	var primaryAI, primaryVal, lot, serial, exp, glnExt string
+	primaryValid := false
 	for _, el := range res.Elements {
 		switch el.AI {
 		case "00", "01", "414":
 			if primaryAI == "" {
 				primaryAI = el.AI
 				primaryVal = el.RawValue
+				primaryValid = el.CheckDigitOK != nil && *el.CheckDigitOK
 			}
 		case "10":
 			lot = el.RawValue
@@ -123,7 +125,7 @@ func ParseBarcode(raw string) BarcodeResult {
 			glnExt = el.RawValue
 		}
 	}
-	if primaryAI != "" {
+	if primaryAI != "" && primaryValid {
 		var b strings.Builder
 		b.WriteString(DefaultDigitalLinkResolver)
 		b.WriteByte('/')
@@ -280,19 +282,29 @@ func appendAIElement(ai, val string, res *BarcodeResult) {
 		} else {
 			el.DisplayValue = iso
 		}
+	case "10", "21":
+		if len(val) < 1 || len(val) > 20 {
+			res.Valid = false
+			res.Errors = append(res.Errors, fmt.Sprintf("AI (%s) %s length must be 1-20 characters (got %d)", ai, spec.label, len(val)))
+		}
 	default:
-		if len(ai) == 4 && (strings.HasPrefix(ai, "310") || strings.HasPrefix(ai, "320")) && isDigits(val) {
-			scale := int(ai[3] - '0')
-			n, err := strconv.ParseInt(val, 10, 64)
-			if err == nil {
-				el.ScaledInt = &n
-				el.Scale = scale
-				if strings.HasPrefix(ai, "310") {
-					el.Unit = "kg"
-				} else {
-					el.Unit = "lb"
+		if len(ai) == 4 && (strings.HasPrefix(ai, "310") || strings.HasPrefix(ai, "320")) {
+			if len(val) != 6 || !isDigits(val) {
+				res.Valid = false
+				res.Errors = append(res.Errors, fmt.Sprintf("AI (%s) %s must be 6 numeric digits (got %q)", ai, spec.label, val))
+			} else {
+				scale := int(ai[3] - '0')
+				n, err := strconv.ParseInt(val, 10, 64)
+				if err == nil {
+					el.ScaledInt = &n
+					el.Scale = scale
+					if strings.HasPrefix(ai, "310") {
+						el.Unit = "kg"
+					} else {
+						el.Unit = "lb"
+					}
+					el.DisplayValue = formatScaledInt(n, scale) + " " + el.Unit
 				}
-				el.DisplayValue = formatScaledInt(n, scale) + " " + el.Unit
 			}
 		}
 	}

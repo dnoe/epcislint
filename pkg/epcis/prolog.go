@@ -2,10 +2,8 @@ package epcis
 
 import (
 	"bytes"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 )
 
 const (
@@ -16,12 +14,13 @@ const (
 )
 
 var (
-	ErrOversized      = errors.New("EPCIS payload exceeds 16 MiB limit")
-	ErrXXEForbidden   = errors.New("ERR_XXE_FORBIDDEN: <!DOCTYPE or <!ENTITY declarations are rejected at byte 0")
-	ErrInvalidControl = errors.New("EPCIS payload contains invalid control byte")
-	ErrDeepNesting    = errors.New("EPCIS payload exceeds maximum nesting depth (64)")
-	ErrEmptyPayload   = errors.New("EPCIS payload is empty")
-	ErrUnknownFormat  = errors.New("unable to detect EPCIS format (expected EPCIS 1.2/2.0 XML or 2.0 JSON-LD)")
+	ErrOversized       = errors.New("EPCIS payload exceeds 16 MiB limit")
+	ErrXXEForbidden    = errors.New("ERR_XXE_FORBIDDEN: <!DOCTYPE or <!ENTITY declarations are rejected at byte 0")
+	ErrInvalidControl  = errors.New("EPCIS payload contains invalid control byte")
+	ErrInvalidEncoding = errors.New("unsupported UTF-16 encoding; expected UTF-8 EPCIS payload")
+	ErrDeepNesting     = errors.New("EPCIS payload exceeds maximum nesting depth (64)")
+	ErrEmptyPayload    = errors.New("EPCIS payload is empty")
+	ErrUnknownFormat   = errors.New("unable to detect EPCIS format (expected EPCIS 1.2/2.0 XML or 2.0 JSON-LD)")
 )
 
 // PrologInfo summarizes the detected wire format from pre-parse inspection.
@@ -30,28 +29,50 @@ type PrologInfo struct {
 	Version string `json:"version"`
 }
 
-// InspectProlog performs byte-0 security checks (size, control bytes, XXE/DTD/ENTITY, nesting depth)
-// and detects the EPCIS wire format without allocating a full DOM.
-func InspectProlog(raw []byte) (PrologInfo, error) {
+func stripBOMAndCheckBytes(raw []byte) ([]byte, error) {
 	if len(raw) > MaxPayloadBytes {
-		return PrologInfo{}, ErrOversized
+		return nil, ErrOversized
 	}
 	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) >= 2 && ((trimmed[0] == 0xFF && trimmed[1] == 0xFE) || (trimmed[0] == 0xFE && trimmed[1] == 0xFF)) {
+		return nil, ErrInvalidEncoding
+	}
 	// Strip UTF-8 BOM if present.
 	trimmed = bytes.TrimPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF})
 	trimmed = bytes.TrimSpace(trimmed)
 	if len(trimmed) == 0 {
-		return PrologInfo{}, ErrEmptyPayload
+		return nil, ErrEmptyPayload
 	}
-
 	// Reject NUL or disallowed ASCII control chars (allow \t, \n, \r).
 	for i := 0; i < len(trimmed); i++ {
 		b := trimmed[i]
 		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
-			return PrologInfo{}, fmt.Errorf("%w at offset %d", ErrInvalidControl, i)
+			return nil, fmt.Errorf("%w at offset %d", ErrInvalidControl, i)
 		}
 	}
+	return trimmed, nil
+}
 
+func containsXXE(trimmed []byte) bool {
+	if len(trimmed) == 0 || trimmed[0] != '<' {
+		return false
+	}
+	lower := bytes.ToLower(trimmed)
+	return bytes.Contains(lower, []byte("<!doctype")) || bytes.Contains(lower, []byte("<!entity"))
+}
+
+// InspectProlog performs byte-0 security checks (size, encoding, control bytes, XXE/DTD/ENTITY, JSON nesting depth)
+// and detects the EPCIS wire format without allocating a full DOM or performing a redundant XML decode pass.
+// XML nesting depth and directive checks are enforced in parseXML's single decoder pass.
+func InspectProlog(raw []byte) (PrologInfo, error) {
+	trimmed, err := stripBOMAndCheckBytes(raw)
+	if err != nil {
+		return PrologInfo{}, err
+	}
+	return inspectPrologTrimmed(trimmed)
+}
+
+func inspectPrologTrimmed(trimmed []byte) (PrologInfo, error) {
 	if trimmed[0] == '{' {
 		if err := checkJSONDepth(trimmed); err != nil {
 			return PrologInfo{}, err
@@ -63,38 +84,8 @@ func InspectProlog(raw []byte) (PrologInfo, error) {
 	}
 
 	if trimmed[0] == '<' {
-		lower := bytes.ToLower(trimmed)
-		if bytes.Contains(lower, []byte("<!doctype")) || bytes.Contains(lower, []byte("<!entity")) {
+		if containsXXE(trimmed) {
 			return PrologInfo{}, ErrXXEForbidden
-		}
-		// Reject unexpected processing instructions containing entity markers or excessive nesting.
-		dec := xml.NewDecoder(bytes.NewReader(trimmed))
-		dec.Strict = true
-		depth := 0
-		for {
-			tok, err := dec.Token()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return PrologInfo{}, fmt.Errorf("XML syntax error: %w", err)
-			}
-			switch t := tok.(type) {
-			case xml.Directive:
-				dl := bytes.ToLower(t)
-				if bytes.Contains(dl, []byte("doctype")) || bytes.Contains(dl, []byte("entity")) {
-					return PrologInfo{}, ErrXXEForbidden
-				}
-			case xml.StartElement:
-				depth++
-				if depth > MaxNestingDepth {
-					return PrologInfo{}, ErrDeepNesting
-				}
-			case xml.EndElement:
-				if depth > 0 {
-					depth--
-				}
-			}
 		}
 		if bytes.Contains(trimmed, []byte("urn:epcglobal:epcis:xsd:2")) ||
 			bytes.Contains(trimmed, []byte(`schemaVersion="2`)) ||

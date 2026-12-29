@@ -31,21 +31,45 @@ func ComputeEventHash(ev Event) string {
 		b.WriteString(";disposition=")
 		b.WriteString(dict.NormalizeDisposition(ev.Disposition))
 	}
+	if len(ev.PersistentDisposition) > 0 {
+		keys := make([]string, 0, len(ev.PersistentDisposition))
+		for k, vals := range ev.PersistentDisposition {
+			if len(vals) > 0 {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			norm := make([]string, len(ev.PersistentDisposition[k]))
+			for i, v := range ev.PersistentDisposition[k] {
+				norm[i] = dict.NormalizeDisposition(v)
+			}
+			writeSorted(&b, "persistentDisposition."+k, norm)
+		}
+	}
 	if ev.ParentID != "" {
 		b.WriteString(";parentID=")
-		b.WriteString(ev.ParentID)
+		b.WriteString(canonEPC(ev.ParentID))
 	}
-	writeSorted(&b, "epcList", ev.EPCList)
-	writeSorted(&b, "childEPCs", ev.ChildEPCs)
-	writeSorted(&b, "inputEPCList", ev.InputEPCList)
-	writeSorted(&b, "outputEPCList", ev.OutputEPCList)
+	writeSortedCanon(&b, "epcList", ev.EPCList)
+	writeSortedCanon(&b, "childEPCs", ev.ChildEPCs)
+	writeSortedCanon(&b, "inputEPCList", ev.InputEPCList)
+	writeSortedCanon(&b, "outputEPCList", ev.OutputEPCList)
+	writeSortedQty(&b, "quantityList", ev.QuantityList)
+	writeSortedQty(&b, "childQuantityList", ev.ChildQuantityList)
+	writeSortedQty(&b, "inputQuantityList", ev.InputQuantityList)
+	writeSortedQty(&b, "outputQuantityList", ev.OutputQuantityList)
+	if ev.TransformationID != "" {
+		b.WriteString(";transformationID=")
+		b.WriteString(ev.TransformationID)
+	}
 	if ev.ReadPoint != "" {
 		b.WriteString(";readPoint=")
-		b.WriteString(ev.ReadPoint)
+		b.WriteString(canonEPC(ev.ReadPoint))
 	}
 	if ev.BizLocation != "" {
 		b.WriteString(";bizLocation=")
-		b.WriteString(ev.BizLocation)
+		b.WriteString(canonEPC(ev.BizLocation))
 	}
 	if ev.ILMD != nil {
 		if ev.ILMD.LotNumber != "" {
@@ -64,8 +88,55 @@ func ComputeEventHash(ev Event) string {
 		}
 		writeSorted(&b, "bizTransactionList", items)
 	}
+	if len(ev.SourceList) > 0 {
+		items := make([]string, 0, len(ev.SourceList))
+		for _, s := range ev.SourceList {
+			items = append(items, dict.NormalizeSourceDestType(s.Type)+":"+canonEPC(s.Value))
+		}
+		writeSorted(&b, "sourceList", items)
+	}
+	if len(ev.DestinationList) > 0 {
+		items := make([]string, 0, len(ev.DestinationList))
+		for _, d := range ev.DestinationList {
+			items = append(items, dict.NormalizeSourceDestType(d.Type)+":"+canonEPC(d.Value))
+		}
+		writeSorted(&b, "destinationList", items)
+	}
+	if ev.ErrorDeclaration != nil {
+		if ev.ErrorDeclaration.DeclarationTime != "" {
+			b.WriteString(";errorDeclaration.declarationTime=")
+			b.WriteString(ev.ErrorDeclaration.DeclarationTime)
+		}
+		if ev.ErrorDeclaration.Reason != "" {
+			b.WriteString(";errorDeclaration.reason=")
+			b.WriteString(ev.ErrorDeclaration.Reason)
+		}
+		writeSorted(&b, "errorDeclaration.correctiveEventIDs", ev.ErrorDeclaration.CorrectiveIDs)
+	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return "ni:///sha-256;" + base64.RawURLEncoding.EncodeToString(sum[:]) + "?ver=CBV2.0"
+}
+
+func writeSortedCanon(b *strings.Builder, label string, items []string) {
+	if len(items) == 0 {
+		return
+	}
+	canon := make([]string, len(items))
+	for i, s := range items {
+		canon[i] = canonEPC(s)
+	}
+	writeSorted(b, label, canon)
+}
+
+func writeSortedQty(b *strings.Builder, label string, list []QuantityElement) {
+	if len(list) == 0 {
+		return
+	}
+	items := make([]string, len(list))
+	for i, q := range list {
+		items[i] = canonEPC(q.EPCClass) + "|" + q.Quantity.String() + "|" + q.UOM
+	}
+	writeSorted(b, label, items)
 }
 
 func writeSorted(b *strings.Builder, label string, items []string) {

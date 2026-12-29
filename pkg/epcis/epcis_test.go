@@ -146,9 +146,195 @@ func TestFirewallsXXEAndPHI(t *testing.T) {
 	if _, err := Parse([]byte(epcisWithPHI)); !errors.Is(err, ErrPHIProhibited) {
 		t.Fatalf("expected ErrPHIProhibited on EPCIS w/ patientName, got %v", err)
 	}
-	hl7 := "MSH|^~\\&|PHARM|CLINIC|EHR|HOSP|20261201||OMP^O09|1|P|2.5\rPID|1||12345||Doe^Jane"
-	if err := EnforceNonPHI([]byte(hl7)); !errors.Is(err, ErrPHIProhibited) {
-		t.Fatalf("expected ErrPHIProhibited on HL7, got %v", err)
+	// Verify raw HL7, X12 837, FHIR JSON, FHIR XML, and namespaced PHI return ErrPHIProhibited directly from Parse.
+	for name, payload := range map[string]string{
+		"raw_hl7":         "MSH|^~\\&|PHARM|CLINIC|EHR|HOSP|20261201||OMP^O09|1|P|2.5\rPID|1||12345||Doe^Jane",
+		"raw_x12_837":     "ISA*00* *00* *ZZ*A*ZZ*B*261201*1000*^*00501*1*0*P*:~ST*837*0001*005010X222A1~",
+		"raw_fhir_json":   `{"resourceType":"Patient","name":[{"family":"Doe"}]}`,
+		"raw_fhir_xml":    `<Patient xmlns="http://hl7.org/fhir"/>`,
+		"ns_fhir_xml":     `<fhir:Patient><fhir:name>Doe</fhir:name></fhir:Patient>`,
+		"ns_patient_name": `<?xml version="1.0"?><epcis:EPCISDocument xmlns:epcis="urn:epcglobal:epcis:xsd:1" schemaVersion="1.2"><hl7:patientName>Jane</hl7:patientName></epcis:EPCISDocument>`,
+		"bom_fhir_json":   "\xEF\xBB\xBF" + `{"resourceType":"Patient"}`,
+	} {
+		if _, err := Parse([]byte(payload)); !errors.Is(err, ErrPHIProhibited) {
+			t.Errorf("Parse(%s): expected ErrPHIProhibited, got %v", name, err)
+		}
+	}
+	// UTF-16 BOM rejected with ErrInvalidEncoding.
+	if _, err := Parse([]byte{0xFF, 0xFE, '<', 0, '?', 0}); !errors.Is(err, ErrInvalidEncoding) {
+		t.Errorf("expected ErrInvalidEncoding on UTF-16 LE BOM, got %v", err)
+	}
+	// Deeply nested XML caught in single-pass parseXML.
+	deep := strings.Repeat("<a>", MaxNestingDepth+2) + "x" + strings.Repeat("</a>", MaxNestingDepth+2)
+	if _, err := Parse([]byte("<EPCISDocument>" + deep + "</EPCISDocument>")); !errors.Is(err, ErrDeepNesting) {
+		t.Errorf("expected ErrDeepNesting on deep XML, got %v", err)
+	}
+}
+
+func TestConvertSecurityAndSpecFixes(t *testing.T) {
+	// 1. XML element injection via event type must fail.
+	badType := `{"@context":["https://ref.gs1.org/standards/epcis/2.0.0/epcis-context.jsonld"],"type":"EPCISDocument","schemaVersion":"2.0","epcisBody":{"eventList":[{"type":"ObjectEvent x=\"1\"","eventTime":"2026-12-01T08:00:00Z","eventTimeZoneOffset":"-05:00","action":"ADD"}]}}`
+	if _, err := Parse([]byte(badType)); err == nil {
+		t.Fatalf("expected error on injected event type in parseJSONLD")
+	}
+	if _, err := Convert(&Document{Events: []Event{{Type: `ObjectEvent x="1"`, EventTime: "2026-12-01T08:00:00Z", EventTimeZoneOffset: "-05:00"}}}, FormatEPCIS20XML, IDModePreserve); err == nil {
+		t.Fatalf("expected error on injected event type in renderXML")
+	}
+
+	// 2. XML tag injection via ILMD.Extra key must fail.
+	if _, err := Convert(&Document{Events: []Event{{Type: "ObjectEvent", EventTime: "2026-12-01T08:00:00Z", EventTimeZoneOffset: "-05:00", ILMD: &ILMD{Extra: map[string]string{"a><script": "x"}}}}}, FormatEPCIS20XML, IDModePreserve); err == nil {
+		t.Fatalf("expected error on invalid ILMD XML tag name")
+	}
+
+	// 3. EPCIS 1.2 XML puts errorDeclaration inside baseExtension, preserves custom URIs, omits empty creationDate.
+	doc := &Document{
+		Events: []Event{{
+			Type:                "ObjectEvent",
+			EventTime:           "2026-12-01T08:00:00Z",
+			EventTimeZoneOffset: "-05:00",
+			EventID:             "ev-1",
+			Action:              "ADD",
+			BizStep:             "https://example.com/custom/step",
+			BizTransactionList:  []BizTransaction{{Type: "https://example.com/btt/custom", Value: "X1"}},
+			ErrorDeclaration:    &ErrorDeclaration{DeclarationTime: "2026-12-02T00:00:00Z", Reason: "did_not_occur"},
+		}},
+	}
+	xml12, err := Convert(doc, FormatEPCIS12XML, IDModePreserve)
+	if err != nil {
+		t.Fatalf("Convert 1.2 XML failed: %v", err)
+	}
+	s := string(xml12)
+	if strings.Contains(s, `creationDate=""`) {
+		t.Errorf("empty creationDate emitted in 1.2 XML:\n%s", s)
+	}
+	if strings.Contains(s, "urn:epcglobal:cbv:bizstep:https://") || strings.Contains(s, "urn:epcglobal:cbv:btt:https://") {
+		t.Errorf("custom URI double-prefixed in 1.2 XML:\n%s", s)
+	}
+	beStart := strings.Index(s, "<baseExtension>")
+	beEnd := strings.Index(s, "</baseExtension>")
+	edStart := strings.Index(s, "<errorDeclaration>")
+	if beStart < 0 || beEnd < 0 || edStart < beStart || edStart > beEnd {
+		t.Errorf("expected <errorDeclaration> inside <baseExtension> in 1.2 XML:\n%s", s)
+	}
+
+	// 4. 2.0-only AssociationEvent and persistentDisposition rejected for 1.2 XML.
+	if _, err := Convert(&Document{Events: []Event{{Type: "AssociationEvent", EventTime: "2026-12-01T08:00:00Z", EventTimeZoneOffset: "-05:00", Action: "ADD"}}}, FormatEPCIS12XML, IDModePreserve); err == nil {
+		t.Errorf("expected error converting AssociationEvent to 1.2 XML")
+	}
+	if _, err := Convert(&Document{Events: []Event{{Type: "ObjectEvent", EventTime: "2026-12-01T08:00:00Z", EventTimeZoneOffset: "-05:00", Action: "ADD", PersistentDisposition: map[string][]string{"set": {"active"}}}}}, FormatEPCIS12XML, IDModePreserve); err == nil {
+		t.Errorf("expected error converting persistentDisposition to 1.2 XML")
+	}
+
+	// 5. ConvertWithOptions respects gcpLen.
+	dlDoc := &Document{
+		Sender: "0614141000012",
+		Events: []Event{{
+			Type:                "ObjectEvent",
+			EventTime:           "2026-12-01T08:00:00Z",
+			EventTimeZoneOffset: "-05:00",
+			Action:              "ADD",
+			EPCList:             []string{"https://id.gs1.org/01/00300012345671/21/SN1"},
+		}},
+	}
+	out6, err := ConvertWithOptions(dlDoc, FormatEPCIS20XML, IDModeURN, 6)
+	if err != nil {
+		t.Fatalf("ConvertWithOptions gcpLen=6 failed: %v", err)
+	}
+	if !strings.Contains(string(out6), "urn:epc:id:sgtin:030001.0234567.SN1") {
+		t.Errorf("expected 6-digit GCP split in URN, got:\n%s", string(out6))
+	}
+	if !strings.Contains(string(out6), "urn:epc:id:sgln:061414.100001.0") {
+		t.Errorf("expected Sender transformed with gcpLen=6 in XML, got:\n%s", string(out6))
+	}
+
+	// 6. Scientific notation decimal parsing (zero floats).
+	for _, tc := range []struct {
+		in    string
+		val   int64
+		scale int
+	}{
+		{"1e3", 1000, 0},
+		{"1.5e2", 150, 0},
+		{"2.50E-2", 25, 3},
+		{"0e10", 0, 0},
+	} {
+		d, err := ParseExactDecimal(tc.in)
+		if err != nil || d.Value != tc.val || d.Scale != tc.scale {
+			t.Errorf("ParseExactDecimal(%q) = (%+v, %v), want (%d, %d)", tc.in, d, err, tc.val, tc.scale)
+		}
+	}
+}
+
+func TestHashAuditAndTreeFixes(t *testing.T) {
+	// Distinct quantity lists must produce distinct EventHash values.
+	ev1 := Event{Type: "TransformationEvent", EventTime: "2026-12-01T09:00:00Z", EventTimeZoneOffset: "-05:00", InputQuantityList: []QuantityElement{{EPCClass: "urn:epc:class:lgtin:0614141.012345.L1", Quantity: ExactDecimal{Value: 10, Scale: 0, Raw: "10"}, UOM: "EA"}}}
+	ev2 := Event{Type: "TransformationEvent", EventTime: "2026-12-01T09:00:00Z", EventTimeZoneOffset: "-05:00", InputQuantityList: []QuantityElement{{EPCClass: "urn:epc:class:lgtin:0614141.012345.L2", Quantity: ExactDecimal{Value: 10, Scale: 0, Raw: "10"}, UOM: "EA"}}}
+	if ComputeEventHash(ev1) == ComputeEventHash(ev2) {
+		t.Fatalf("expected distinct EventHash for distinct inputQuantityList")
+	}
+	// Canonical URN vs Digital Link must produce identical EventHash.
+	hURN := ComputeEventHash(Event{Type: "ObjectEvent", EventTime: "2026-12-01T08:00:00Z", EventTimeZoneOffset: "-05:00", Action: "ADD", EPCList: []string{"urn:epc:id:sgtin:0300012.034567.SN1"}})
+	hDL := ComputeEventHash(Event{Type: "ObjectEvent", EventTime: "2026-12-01T08:00:00Z", EventTimeZoneOffset: "-05:00", Action: "ADD", EPCList: []string{"https://id.gs1.org/01/00300012345671/21/SN1"}})
+	if hURN != hDL {
+		t.Fatalf("expected identical EventHash for canonical URN vs DL: %s vs %s", hURN, hDL)
+	}
+
+	// TraceLink audit flags missing MasterData even when len(MasterData) == 0.
+	noMD := &Document{
+		Events: []Event{{
+			Type:                "ObjectEvent",
+			EventTime:           "2026-12-01T10:00:00Z",
+			EventTimeZoneOffset: "-05:00",
+			Action:              "OBSERVE",
+			BizStep:             "shipping",
+			BizLocation:         "urn:epc:id:sgln:0614141.00001.0",
+			BizTransactionList:  []BizTransaction{{Type: "po", Value: "PO1"}},
+			SourceList:          []PartyRef{{Type: "owning_party", Value: "urn:epc:id:sgln:0614141.00001.0"}},
+			DestinationList:     []PartyRef{{Type: "owning_party", Value: "urn:epc:id:sgln:0614141.00002.0"}},
+		}},
+	}
+	rep := Audit(noMD, "tracelink")
+	foundMissingMD := false
+	for _, f := range rep.Findings {
+		if f.Code == "ERR_GLN_VOCAB_MISSING" {
+			foundMissingMD = true
+		}
+	}
+	if !foundMissingMD {
+		t.Fatalf("expected ERR_GLN_VOCAB_MISSING when MasterData is empty under tracelink, got %+v", rep.Findings)
+	}
+
+	// SGTIN whose serial contains "/00/" must NOT be misclassified as SSCC.
+	doc := &Document{
+		Events: []Event{{
+			Type:                "ObjectEvent",
+			EventTime:           "2026-12-01T08:00:00",
+			EventTimeZoneOffset: "-05:00",
+			Action:              "ADD",
+			BizStep:             "commissioning",
+			EPCList:             []string{"https://id.gs1.org/01/00300012345671/21/ABC/00/XYZ"},
+		}, {
+			Type:                "ObjectEvent",
+			EventTime:           "2026-12-01T12:00:00",
+			EventTimeZoneOffset: "+00:00",
+			Action:              "OBSERVE",
+			BizStep:             "shipping",
+			EPCList:             []string{"https://id.gs1.org/01/00300012345671/21/ABC/00/XYZ"},
+		}},
+	}
+	tree := VerifyAggregation(doc)
+	if tree.TotalPallets != 0 || tree.TotalItems != 1 {
+		t.Fatalf("expected SGTIN with /00/ serial classified as item, got %+v", tree)
+	}
+	// 08:00-05:00 = 13:00Z, 12:00+00:00 = 12:00Z -> shipping precedes commissioning!
+	foundChron := false
+	for _, f := range tree.Findings {
+		if f.Code == "ERR_AGG_CHRONOLOGY_VIOLATION" {
+			foundChron = true
+		}
+	}
+	if !foundChron {
+		t.Fatalf("expected ERR_AGG_CHRONOLOGY_VIOLATION using eventTimeZoneOffset, got %+v", tree.Findings)
 	}
 }
 

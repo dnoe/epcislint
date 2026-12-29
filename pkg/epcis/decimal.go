@@ -13,7 +13,7 @@ type ExactDecimal struct {
 	Raw   string `json:"raw"`
 }
 
-// ParseExactDecimal parses a decimal string (e.g. "12.500", "24", "-3.25") into exact int64 scaled form.
+// ParseExactDecimal parses a decimal string (e.g. "12.500", "24", "-3.25", "1e3", "1.5e2") into exact int64 scaled form.
 func ParseExactDecimal(s string) (ExactDecimal, error) {
 	raw := strings.TrimSpace(s)
 	if raw == "" {
@@ -30,6 +30,21 @@ func ParseExactDecimal(s string) (ExactDecimal, error) {
 	if body == "" {
 		return ExactDecimal{}, fmt.Errorf("invalid decimal %q", raw)
 	}
+
+	exp := 0
+	if eIdx := strings.IndexAny(body, "eE"); eIdx >= 0 {
+		expStr := body[eIdx+1:]
+		body = body[:eIdx]
+		if expStr == "" || body == "" {
+			return ExactDecimal{}, fmt.Errorf("invalid decimal exponent in %q", raw)
+		}
+		eVal, err := strconv.Atoi(expStr)
+		if err != nil || eVal < -100 || eVal > 100 {
+			return ExactDecimal{}, fmt.Errorf("invalid decimal exponent in %q", raw)
+		}
+		exp = eVal
+	}
+
 	parts := strings.Split(body, ".")
 	if len(parts) > 2 {
 		return ExactDecimal{}, fmt.Errorf("invalid decimal %q", raw)
@@ -49,13 +64,26 @@ func ParseExactDecimal(s string) (ExactDecimal, error) {
 			}
 		}
 	}
-	scale := len(fracPart)
+
+	scale := len(fracPart) - exp
+	combined := strings.TrimLeft(intPart+fracPart, "0")
+	if combined == "" {
+		return ExactDecimal{Value: 0, Scale: 0, Raw: raw}, nil
+	}
+	for scale > 0 && strings.HasSuffix(combined, "0") {
+		combined = combined[:len(combined)-1]
+		scale--
+	}
+	if scale < 0 {
+		zeros := -scale
+		if len(combined)+zeros > 19 {
+			return ExactDecimal{}, fmt.Errorf("decimal overflow in %q", raw)
+		}
+		combined += strings.Repeat("0", zeros)
+		scale = 0
+	}
 	if scale > 9 {
 		return ExactDecimal{}, fmt.Errorf("decimal scale exceeds 9 digits in %q", raw)
-	}
-	combined := intPart + fracPart
-	if combined == "" {
-		combined = "0"
 	}
 	val, err := strconv.ParseInt(combined, 10, 64)
 	if err != nil {

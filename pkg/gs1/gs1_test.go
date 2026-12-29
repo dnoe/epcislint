@@ -144,3 +144,54 @@ func TestParsedIDCheckDigitJSONString(t *testing.T) {
 		t.Fatalf("expected CheckDigit string \"1\", got %q", id.CheckDigit)
 	}
 }
+
+func TestIsBarcodeAndDigitalLinkPrefixAndQuery(t *testing.T) {
+	if IsBarcodeInput("https://id.gs1.org/01/00300012345671/21/AB(1)") {
+		t.Errorf("Digital Link containing '(' must not be routed to ParseBarcode")
+	}
+	if IsBarcodeInput("urn:epc:id:sgtin:0300012.034567.AB(1)") {
+		t.Errorf("URN containing '(' must not be routed to ParseBarcode")
+	}
+	if !IsBarcodeInput("(01)00300012345671(21)SN1") {
+		t.Errorf("expected parenthesized barcode to match IsBarcodeInput")
+	}
+
+	// Query-string qualifier -> lgtin.
+	ql, err := ParseIdentifier("https://id.gs1.org/01/00300012345671?10=LOT1", 7)
+	if err != nil || ql.Type != "lgtin" || ql.QualifierVal != "LOT1" {
+		t.Errorf("expected lgtin from query qualifier, got (%+v, %v)", ql, err)
+	}
+	// Custom path prefix (odd segment offset).
+	cp, err := ParseIdentifier("https://example.com/dl/01/00300012345671/21/SN1", 7)
+	if err != nil || cp.Type != "sgtin" || cp.QualifierVal != "SN1" {
+		t.Errorf("expected sgtin from custom prefix DL, got (%+v, %v)", cp, err)
+	}
+	// Reject bad URN kinds / empty serials / short 8004.
+	for _, bad := range []string{
+		"urn:epc:id:sgtin:0300012.034567.",
+		"urn:epc:bogus:sgtin:0300012.034567.SN1",
+		"https://id.gs1.org/8004/12345",
+	} {
+		if _, err := ParseIdentifier(bad, 7); err == nil {
+			t.Errorf("expected error for invalid identifier %q", bad)
+		}
+	}
+	// Raw FNC1 with '(' inside AI 21 stays in FNC1 mode.
+	fnc1Paren := "]d2010030001234567121SN(1)\x1d10LOT1"
+	r := ParseBarcode(fnc1Paren)
+	if !r.Valid || len(r.Elements) != 3 || r.Elements[1].RawValue != "SN(1)" {
+		t.Errorf("expected FNC1 parse with '(' in AI 21, got %+v", r)
+	}
+	// Invalid Mod-10 must omit DigitalLink.
+	badCD := ParseBarcode("(01)00300012345670(21)SN1")
+	if badCD.Valid || badCD.DigitalLink != "" {
+		t.Errorf("expected invalid barcode to omit DigitalLink, got %+v", badCD)
+	}
+	// GS1 §7.12 sliding 50-year window.
+	if d, err := parseGS1DateAt("760101", 2026); err != nil || d != "2076-01-01" {
+		t.Errorf("expected 2076-01-01, got (%q, %v)", d, err)
+	}
+	if d, err := parseGS1DateAt("770101", 2026); err != nil || d != "1977-01-01" {
+		t.Errorf("expected 1977-01-01, got (%q, %v)", d, err)
+	}
+}

@@ -4,9 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+var reBarcodeParenPrefix = regexp.MustCompile(`^\(\d{2,4}\)`)
 
 // DefaultDigitalLinkResolver is the standard GS1 resolver host.
 const DefaultDigitalLinkResolver = "https://id.gs1.org"
@@ -35,8 +39,12 @@ type ParsedID struct {
 // IsBarcodeInput reports whether raw looks like a parenthesized or FNC1/AIM-prefixed GS1 barcode string.
 func IsBarcodeInput(raw string) bool {
 	s := strings.TrimSpace(raw)
-	return strings.Contains(s, "(") || strings.Contains(s, "\x1d") ||
-		strings.HasPrefix(s, "]C1") || strings.HasPrefix(s, "]d2") || strings.HasPrefix(s, "]Q3")
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "urn:") {
+		return false
+	}
+	return strings.HasPrefix(s, "]C1") || strings.HasPrefix(s, "]d2") || strings.HasPrefix(s, "]Q3") ||
+		strings.Contains(s, "\x1d") || reBarcodeParenPrefix.MatchString(s)
 }
 
 func isDigits(s string) bool {
@@ -218,13 +226,16 @@ func parseEPCURN(raw string) (ParsedID, error) {
 
 	switch scheme {
 	case "sgtin":
+		if kind != "id" && kind != "idpat" {
+			return ParsedID{}, fmt.Errorf("%w: sgtin requires URN kind 'id' or 'idpat' (got %q)", ErrInvalidIdentifier, kind)
+		}
 		fields := strings.Split(rest, ".")
 		if len(fields) != 3 {
 			return ParsedID{}, fmt.Errorf("%w: sgtin requires 3 dot-separated parts", ErrInvalidIdentifier)
 		}
 		gcp, itemRef, serEnc := fields[0], fields[1], fields[2]
-		if !isDigits(gcp) || !isDigits(itemRef) || len(gcp)+len(itemRef) != 13 || len(itemRef) < 1 {
-			return ParsedID{}, fmt.Errorf("%w: sgtin prefix+itemRef must total 13 digits", ErrInvalidIdentifier)
+		if !isDigits(gcp) || len(gcp) < 6 || len(gcp) > 12 || !isDigits(itemRef) || len(gcp)+len(itemRef) != 13 || len(itemRef) < 1 {
+			return ParsedID{}, fmt.Errorf("%w: sgtin prefix (6-12 digits)+itemRef must total 13 digits", ErrInvalidIdentifier)
 		}
 		ind := itemRef[:1]
 		item := itemRef[1:]
@@ -237,6 +248,9 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		ser, err := gs1PercentDecode(serEnc)
 		if err != nil {
 			return ParsedID{}, fmt.Errorf("%w: invalid sgtin serial encoding", ErrInvalidIdentifier)
+		}
+		if kind == "id" && ser == "" {
+			return ParsedID{}, fmt.Errorf("%w: sgtin serial cannot be empty", ErrInvalidIdentifier)
 		}
 		out.CompanyPrefix = gcp
 		out.PrimaryKey = gtin14
@@ -252,13 +266,16 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		return out, nil
 
 	case "lgtin":
+		if kind != "class" {
+			return ParsedID{}, fmt.Errorf("%w: lgtin requires URN kind 'class' (got %q)", ErrInvalidIdentifier, kind)
+		}
 		fields := strings.Split(rest, ".")
 		if len(fields) != 3 {
 			return ParsedID{}, fmt.Errorf("%w: lgtin requires 3 dot-separated parts", ErrInvalidIdentifier)
 		}
 		gcp, itemRef, lotEnc := fields[0], fields[1], fields[2]
-		if !isDigits(gcp) || !isDigits(itemRef) || len(gcp)+len(itemRef) != 13 || len(itemRef) < 1 {
-			return ParsedID{}, fmt.Errorf("%w: lgtin prefix+itemRef must total 13 digits", ErrInvalidIdentifier)
+		if !isDigits(gcp) || len(gcp) < 6 || len(gcp) > 12 || !isDigits(itemRef) || len(gcp)+len(itemRef) != 13 || len(itemRef) < 1 {
+			return ParsedID{}, fmt.Errorf("%w: lgtin prefix (6-12 digits)+itemRef must total 13 digits", ErrInvalidIdentifier)
 		}
 		ind := itemRef[:1]
 		item := itemRef[1:]
@@ -272,6 +289,9 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		if err != nil {
 			return ParsedID{}, fmt.Errorf("%w: invalid lgtin lot encoding", ErrInvalidIdentifier)
 		}
+		if lot == "" {
+			return ParsedID{}, fmt.Errorf("%w: lgtin lot cannot be empty", ErrInvalidIdentifier)
+		}
 		out.CompanyPrefix = gcp
 		out.PrimaryKey = gtin14
 		out.PrimaryAI = "01"
@@ -282,13 +302,16 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		return out, nil
 
 	case "sscc":
+		if kind != "id" && kind != "idpat" {
+			return ParsedID{}, fmt.Errorf("%w: sscc requires URN kind 'id' or 'idpat' (got %q)", ErrInvalidIdentifier, kind)
+		}
 		fields := strings.Split(rest, ".")
 		if len(fields) != 2 {
 			return ParsedID{}, fmt.Errorf("%w: sscc requires 2 dot-separated parts", ErrInvalidIdentifier)
 		}
 		gcp, serRef := fields[0], fields[1]
-		if !isDigits(gcp) || !isDigits(serRef) || len(gcp)+len(serRef) != 17 || len(serRef) < 1 {
-			return ParsedID{}, fmt.Errorf("%w: sscc prefix+serialRef must total 17 digits", ErrInvalidIdentifier)
+		if !isDigits(gcp) || len(gcp) < 6 || len(gcp) > 12 || !isDigits(serRef) || len(gcp)+len(serRef) != 17 || len(serRef) < 1 {
+			return ParsedID{}, fmt.Errorf("%w: sscc prefix (6-12 digits)+serialRef must total 17 digits", ErrInvalidIdentifier)
 		}
 		ext := serRef[:1]
 		ser := serRef[1:]
@@ -306,13 +329,16 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		return out, nil
 
 	case "sgln":
+		if kind != "id" && kind != "idpat" {
+			return ParsedID{}, fmt.Errorf("%w: sgln requires URN kind 'id' or 'idpat' (got %q)", ErrInvalidIdentifier, kind)
+		}
 		fields := strings.Split(rest, ".")
 		if len(fields) != 3 {
 			return ParsedID{}, fmt.Errorf("%w: sgln requires 3 dot-separated parts", ErrInvalidIdentifier)
 		}
 		gcp, locRef, extEnc := fields[0], fields[1], fields[2]
-		if !isDigits(gcp) || !isDigits(locRef) || len(gcp)+len(locRef) != 12 {
-			return ParsedID{}, fmt.Errorf("%w: sgln prefix+locRef must total 12 digits", ErrInvalidIdentifier)
+		if !isDigits(gcp) || len(gcp) < 6 || len(gcp) > 12 || !isDigits(locRef) || len(gcp)+len(locRef) != 12 {
+			return ParsedID{}, fmt.Errorf("%w: sgln prefix (6-12 digits)+locRef must total 12 digits", ErrInvalidIdentifier)
 		}
 		body := gcp + locRef
 		cd, err := ComputeMod10(body)
@@ -338,13 +364,16 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		return out, nil
 
 	case "grai":
+		if kind != "id" && kind != "idpat" {
+			return ParsedID{}, fmt.Errorf("%w: grai requires URN kind 'id' or 'idpat' (got %q)", ErrInvalidIdentifier, kind)
+		}
 		fields := strings.Split(rest, ".")
 		if len(fields) != 3 {
 			return ParsedID{}, fmt.Errorf("%w: grai requires 3 dot-separated parts", ErrInvalidIdentifier)
 		}
 		gcp, assetType, serEnc := fields[0], fields[1], fields[2]
-		if !isDigits(gcp) || !isDigits(assetType) || len(gcp)+len(assetType) != 12 {
-			return ParsedID{}, fmt.Errorf("%w: grai prefix+assetType must total 12 digits", ErrInvalidIdentifier)
+		if !isDigits(gcp) || len(gcp) < 6 || len(gcp) > 12 || !isDigits(assetType) || len(gcp)+len(assetType) != 12 {
+			return ParsedID{}, fmt.Errorf("%w: grai prefix (6-12 digits)+assetType must total 12 digits", ErrInvalidIdentifier)
 		}
 		body := gcp + assetType
 		cd, err := ComputeMod10(body)
@@ -356,6 +385,9 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		if err != nil {
 			return ParsedID{}, fmt.Errorf("%w: invalid grai serial encoding", ErrInvalidIdentifier)
 		}
+		if kind == "id" && ser == "" {
+			return ParsedID{}, fmt.Errorf("%w: grai serial cannot be empty", ErrInvalidIdentifier)
+		}
 		out.CompanyPrefix = gcp
 		out.PrimaryKey = grai14
 		out.PrimaryAI = "8003"
@@ -365,17 +397,23 @@ func parseEPCURN(raw string) (ParsedID, error) {
 		return out, nil
 
 	case "giai":
+		if kind != "id" && kind != "idpat" {
+			return ParsedID{}, fmt.Errorf("%w: giai requires URN kind 'id' or 'idpat' (got %q)", ErrInvalidIdentifier, kind)
+		}
 		fields := strings.SplitN(rest, ".", 2)
 		if len(fields) != 2 {
 			return ParsedID{}, fmt.Errorf("%w: giai requires 2 dot-separated parts", ErrInvalidIdentifier)
 		}
 		gcp, assetEnc := fields[0], fields[1]
-		if !isDigits(gcp) {
-			return ParsedID{}, fmt.Errorf("%w: giai prefix must be numeric", ErrInvalidIdentifier)
+		if !isDigits(gcp) || len(gcp) < 6 || len(gcp) > 12 {
+			return ParsedID{}, fmt.Errorf("%w: giai prefix must be 6-12 digits", ErrInvalidIdentifier)
 		}
 		asset, err := gs1PercentDecode(assetEnc)
 		if err != nil {
 			return ParsedID{}, fmt.Errorf("%w: invalid giai encoding", ErrInvalidIdentifier)
+		}
+		if asset == "" {
+			return ParsedID{}, fmt.Errorf("%w: giai individual asset reference cannot be empty", ErrInvalidIdentifier)
 		}
 		out.CompanyPrefix = gcp
 		out.PrimaryKey = gcp + asset
@@ -397,22 +435,44 @@ func parseDigitalLink(raw string, gcpLen int) (ParsedID, error) {
 	if len(segs) < 2 {
 		return ParsedID{}, fmt.Errorf("%w: Digital Link path missing AI/value pairs", ErrInvalidIdentifier)
 	}
-	// Find primary AI from right-most recognized primary segment pairs
-	pairs := make([]struct{ ai, val string }, 0, len(segs)/2)
-	for i := 0; i+1 < len(segs); i += 2 {
+	// Locate the first valid primary AI at any path segment index (supporting Digital Link 1.2 custom prefixes).
+	primIdx := -1
+	for i := 0; i+1 < len(segs); i++ {
+		if segs[i] == "00" || segs[i] == "01" || segs[i] == "414" || segs[i] == "8003" || segs[i] == "8004" {
+			primIdx = i
+			break
+		}
+	}
+	if primIdx < 0 {
+		return ParsedID{}, fmt.Errorf("%w: unsupported primary AI %q in Digital Link", ErrUnsupportedScheme, segs[0])
+	}
+	pairs := make([]struct{ ai, val string }, 0, (len(segs)-primIdx)/2)
+	for i := primIdx; i+1 < len(segs); i += 2 {
 		val, decErr := url.PathUnescape(segs[i+1])
 		if decErr != nil {
 			return ParsedID{}, fmt.Errorf("%w: bad percent encoding in Digital Link", ErrInvalidIdentifier)
 		}
 		pairs = append(pairs, struct{ ai, val string }{segs[i], val})
 	}
-	prim := pairs[0]
-	for _, p := range pairs {
-		if p.ai == "00" || p.ai == "01" || p.ai == "414" || p.ai == "8003" || p.ai == "8004" {
-			prim = p
-			break
+	// Merge query-string qualifiers (10, 21, 254) if not already provided in the path.
+	if u.RawQuery != "" {
+		q := u.Query()
+		for _, qai := range []string{"10", "21", "254"} {
+			if qv := q.Get(qai); qv != "" {
+				found := false
+				for _, p := range pairs {
+					if p.ai == qai {
+						found = true
+						break
+					}
+				}
+				if !found {
+					pairs = append(pairs, struct{ ai, val string }{qai, qv})
+				}
+			}
 		}
 	}
+	prim := pairs[0]
 
 	out := ParsedID{
 		Original:    raw,
@@ -524,8 +584,8 @@ func parseDigitalLink(raw string, gcpLen int) (ParsedID, error) {
 		return out, nil
 
 	case "8004":
-		if !isDigits(prim.val[:min(6, len(prim.val))]) {
-			return ParsedID{}, fmt.Errorf("%w: GIAI (AI 8004) must begin with numeric prefix", ErrInvalidIdentifier)
+		if len(prim.val) < 6 || !isDigits(prim.val[:6]) {
+			return ParsedID{}, fmt.Errorf("%w: GIAI (AI 8004) must begin with at least 6 numeric digits", ErrInvalidIdentifier)
 		}
 		out.Type = "giai"
 		out.CheckDigitOK = true
@@ -551,8 +611,13 @@ func ExtractGTIN14FromEPC(raw string) string {
 	return ""
 }
 
-// ParseGS1Date validates a 6-digit YYMMDD GS1 date (supporting DD=00 for last day of month) and returns YYYY-MM-DD.
+// ParseGS1Date validates a 6-digit YYMMDD GS1 date (supporting DD=00 for last day of month)
+// using the GS1 General Specifications §7.12 sliding 50-year window relative to the current UTC year.
 func ParseGS1Date(yymmdd string) (string, error) {
+	return parseGS1DateAt(yymmdd, time.Now().UTC().Year())
+}
+
+func parseGS1DateAt(yymmdd string, refYear int) (string, error) {
 	if len(yymmdd) != 6 || !isDigits(yymmdd) {
 		return "", fmt.Errorf("invalid GS1 date %q: expected 6 digits YYMMDD", yymmdd)
 	}
@@ -562,9 +627,13 @@ func ParseGS1Date(yymmdd string) (string, error) {
 	if mm < 1 || mm > 12 {
 		return "", fmt.Errorf("invalid GS1 date month %02d in %q", mm, yymmdd)
 	}
-	year := 2000 + yy
-	if yy >= 51 {
-		year = 1900 + yy
+	curCentury := (refYear / 100) * 100
+	year := curCentury + yy
+	diff := year - refYear
+	if diff >= 51 {
+		year -= 100
+	} else if diff < -49 {
+		year += 100
 	}
 	lastDay := daysInMonth(year, mm)
 	if dd == 0 {

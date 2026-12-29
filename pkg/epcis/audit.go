@@ -2,10 +2,17 @@ package epcis
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/dnoe/epcislint/pkg/dict"
 	"github.com/dnoe/epcislint/pkg/gs1"
+)
+
+var (
+	reTZOffset = regexp.MustCompile(`^[+-](0\d|1[0-4]):[0-5]\d$`)
+	reISODate  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 )
 
 // SupportedProfiles lists all supported validation/compliance profiles.
@@ -111,6 +118,35 @@ func Audit(doc *Document, profile string) AuditReport {
 	checkID(0, "sbdh.receiver", doc.Receiver)
 
 	for _, ev := range doc.Events {
+		if !isValidEventType(ev.Type) {
+			add(Finding{
+				Severity:    "error",
+				Code:        "ERR_INVALID_EVENT_TYPE",
+				EventIndex:  ev.Index,
+				Field:       "type",
+				Message:     fmt.Sprintf("Invalid or unsupported EPCIS event type %q", ev.Type),
+				Remediation: "Use one of ObjectEvent, AggregationEvent, TransactionEvent, TransformationEvent, AssociationEvent, or QuantityEvent.",
+			})
+		}
+		if strings.TrimSpace(ev.EventTime) == "" {
+			add(Finding{
+				Severity:    "error",
+				Code:        "ERR_INVALID_EVENT_TIME",
+				EventIndex:  ev.Index,
+				Field:       "eventTime",
+				Message:     "Event is missing eventTime",
+				Remediation: "Include an ISO 8601 / RFC 3339 eventTime timestamp.",
+			})
+		} else if _, ok := parseEventTimeWithOffset(ev.EventTime, ev.EventTimeZoneOffset); !ok {
+			add(Finding{
+				Severity:    "error",
+				Code:        "ERR_INVALID_EVENT_TIME",
+				EventIndex:  ev.Index,
+				Field:       "eventTime",
+				Message:     fmt.Sprintf("Invalid eventTime %q", ev.EventTime),
+				Remediation: "Format eventTime as RFC 3339 (e.g., 2026-12-01T08:00:00Z).",
+			})
+		}
 		if ev.EventTimeZoneOffset == "" {
 			add(Finding{
 				Severity:    "error",
@@ -120,6 +156,56 @@ func Audit(doc *Document, profile string) AuditReport {
 				Message:     "Event is missing eventTimeZoneOffset",
 				Remediation: "Include UTC offset such as -05:00 or +00:00.",
 			})
+		} else if !reTZOffset.MatchString(ev.EventTimeZoneOffset) {
+			add(Finding{
+				Severity:    "error",
+				Code:        "ERR_INVALID_EVENT_TIMEZONE",
+				EventIndex:  ev.Index,
+				Field:       "eventTimeZoneOffset",
+				Message:     fmt.Sprintf("Invalid eventTimeZoneOffset %q", ev.EventTimeZoneOffset),
+				Remediation: "Format eventTimeZoneOffset as +HH:MM or -HH:MM (within +/-14:59).",
+			})
+		}
+		needsAction := ev.Type == "ObjectEvent" || ev.Type == "AggregationEvent" || ev.Type == "TransactionEvent" || ev.Type == "AssociationEvent"
+		if needsAction && ev.Action == "" {
+			add(Finding{
+				Severity:    "error",
+				Code:        "ERR_INVALID_ACTION",
+				EventIndex:  ev.Index,
+				Field:       "action",
+				Message:     fmt.Sprintf("%s is missing required action (ADD, OBSERVE, or DELETE)", ev.Type),
+				Remediation: "Set action to ADD, OBSERVE, or DELETE.",
+			})
+		} else if ev.Action != "" && ev.Action != "ADD" && ev.Action != "OBSERVE" && ev.Action != "DELETE" {
+			add(Finding{
+				Severity:    "error",
+				Code:        "ERR_INVALID_ACTION",
+				EventIndex:  ev.Index,
+				Field:       "action",
+				Message:     fmt.Sprintf("Invalid EPCIS action %q (expected ADD, OBSERVE, or DELETE)", ev.Action),
+				Remediation: "Set action to ADD, OBSERVE, or DELETE.",
+			})
+		}
+		if ev.ILMD != nil && ev.ILMD.ExpirationDate != "" {
+			if !reISODate.MatchString(ev.ILMD.ExpirationDate) {
+				add(Finding{
+					Severity:    "error",
+					Code:        "ERR_INVALID_ILMD_EXPIRY",
+					EventIndex:  ev.Index,
+					Field:       "ilmd.itemExpirationDate",
+					Message:     fmt.Sprintf("Invalid ILMD expiration date %q (expected YYYY-MM-DD)", ev.ILMD.ExpirationDate),
+					Remediation: "Format itemExpirationDate as ISO YYYY-MM-DD.",
+				})
+			} else if _, err := time.Parse("2006-01-02", ev.ILMD.ExpirationDate); err != nil {
+				add(Finding{
+					Severity:    "error",
+					Code:        "ERR_INVALID_ILMD_EXPIRY",
+					EventIndex:  ev.Index,
+					Field:       "ilmd.itemExpirationDate",
+					Message:     fmt.Sprintf("Invalid calendar date %q in ILMD expiration", ev.ILMD.ExpirationDate),
+					Remediation: "Provide a valid YYYY-MM-DD expiration date.",
+				})
+			}
 		}
 		if ev.BizStep != "" && !dict.IsValidBizStep(ev.BizStep) {
 			add(Finding{
@@ -179,7 +265,10 @@ func Audit(doc *Document, profile string) AuditReport {
 		// TraceLink master-data GLN vocabulary checks
 		if p == "tracelink" || p == "dscsa" {
 			checkVocab := func(field, gln string) {
-				if gln == "" || len(doc.MasterData) == 0 {
+				if gln == "" {
+					return
+				}
+				if p == "dscsa" && len(doc.MasterData) == 0 {
 					return
 				}
 				if vocabIDs[gln] {
@@ -296,9 +385,27 @@ func Audit(doc *Document, profile string) AuditReport {
 			if bs == "shipping" || bs == "receiving" {
 				hasTLC := ev.ILMD != nil && ev.ILMD.LotNumber != ""
 				if !hasTLC {
-					for _, q := range ev.QuantityList {
-						if strings.Contains(q.EPCClass, ":lgtin:") || strings.Contains(q.EPCClass, "/10/") {
-							hasTLC = true
+					for _, qlist := range [][]QuantityElement{ev.QuantityList, ev.ChildQuantityList, ev.InputQuantityList, ev.OutputQuantityList} {
+						for _, q := range qlist {
+							if strings.Contains(q.EPCClass, ":lgtin:") || strings.Contains(q.EPCClass, "/10/") {
+								hasTLC = true
+								break
+							}
+						}
+						if hasTLC {
+							break
+						}
+					}
+				}
+				if !hasTLC {
+					for _, elist := range [][]string{ev.EPCList, ev.InputEPCList, ev.OutputEPCList} {
+						for _, id := range elist {
+							if strings.Contains(id, ":lgtin:") || strings.Contains(id, "/10/") {
+								hasTLC = true
+								break
+							}
+						}
+						if hasTLC {
 							break
 						}
 					}

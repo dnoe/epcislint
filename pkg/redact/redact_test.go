@@ -68,3 +68,28 @@ func TestRedactAllIdentifiersAndDigitalLinkVariants(t *testing.T) {
 		t.Fatal("missing /414/ in redacted output")
 	}
 }
+
+func TestRedactCustomPrefixGRAIGIAINamespacesAndSalt(t *testing.T) {
+	in := `https://track.acmemed.com/dl/01/00300012345671/21/REALSERIAL
+<epc>urn:epc:id:sgtin:0300012.034567.SN1</epc>
+<epc>https://id.gs1.org/01/00300012345671/21/SN1</epc>
+<epc>urn:epc:id:grai:0614141.12345.RET99</epc>
+<epc>urn:epc:id:giai:0614141.ASSET77</epc>
+<ns1:lotNumber attr="x">PRIVLOT</ns1:lotNumber>
+<epcis:bizTransaction type="po">PO-999</epcis:bizTransaction>
+<cbvmda:itemExpirationDate>2028-04-15</cbvmda:itemExpirationDate>`
+
+	r := Redact(in)
+	for _, secret := range []string{"track.acmemed.com", "00300012345671", "REALSERIAL", "RET99", "ASSET77", "PRIVLOT", "PO-999", "2028-04-15"} {
+		if strings.Contains(r.Redacted, secret) {
+			t.Errorf("secret %q leaked in redacted output:\n%s", secret, r.Redacted)
+		}
+	}
+	if !strings.Contains(r.Redacted, "https://id.gs1.org/01/") {
+		t.Errorf("expected rewritten resolver host in output:\n%s", r.Redacted)
+	}
+	rs := RedactWithSalt(in, "ephemeral-salt-1")
+	if rs.Redacted == r.Redacted {
+		t.Errorf("expected RedactWithSalt to differ from unsalted Redact")
+	}
+}
