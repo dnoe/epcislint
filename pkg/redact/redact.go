@@ -17,11 +17,11 @@ type Result struct {
 
 var (
 	reSGTIN     = regexp.MustCompile(`urn:epc:(id|idpat):sgtin:(\d{6,12})\.(\d{1,7})\.(\*|[A-Za-z0-9%._-]+)`)
-	reSSCC      = regexp.MustCompile(`urn:epc:(?:id|idpat):sscc:(\d{6,12})\.(\d{5,11})`)
-	reSGLN      = regexp.MustCompile(`urn:epc:(?:id|idpat):sgln:(\d{6,12})\.(\d{1,6})\.([A-Za-z0-9%._-]+)`)
+	reSSCC      = regexp.MustCompile(`urn:epc:(id|idpat):sscc:(\d{6,12})\.(\d{5,11})`)
+	reSGLN      = regexp.MustCompile(`urn:epc:(id|idpat):sgln:(\d{6,12})\.(\d{1,6})\.([A-Za-z0-9%._-]+)`)
 	reLGTIN     = regexp.MustCompile(`urn:epc:class:lgtin:(\d{6,12})\.(\d{1,7})\.([A-Za-z0-9%._-]+)`)
-	reGRAI      = regexp.MustCompile(`urn:epc:(?:id|idpat):grai:(\d{6,12})\.(\d{1,6})\.([A-Za-z0-9%._-]+)`)
-	reGIAI      = regexp.MustCompile(`urn:epc:(?:id|idpat):giai:(\d{6,12})\.([A-Za-z0-9%._-]+)`)
+	reGRAI      = regexp.MustCompile(`urn:epc:(id|idpat):grai:(\d{6,12})\.(\d{1,6})\.([A-Za-z0-9%._-]+)`)
+	reGIAI      = regexp.MustCompile(`urn:epc:(id|idpat):giai:(\d{6,12})\.([A-Za-z0-9%._-]+)`)
 	reDL        = regexp.MustCompile(`https?://[^\s"'<>]+/(?:01/\d{8,14}|00/\d{18}|414/\d{13}|8003/\d{14}[^\s"'<>]*|8004/[A-Za-z0-9%._-]{6,})[^\s"'<>]*`)
 	reSBDHId    = regexp.MustCompile(`(<(?:[A-Za-z_][\w.-]*:)?Identifier\b[^>]*>)([^<]+)(</(?:[A-Za-z_][\w.-]*:)?Identifier>)`)
 	rePartyJ    = regexp.MustCompile(`("(?:sender|receiver)"\s*:\s*")(\d{13})(")`)
@@ -65,18 +65,27 @@ func detTag(salt, seed, prefix string) string {
 }
 
 func redactGTIN14(salt, gtin14 string) string {
+	if len(gtin14) < 13 {
+		return detDigits(salt, "gtin:"+gtin14, len(gtin14))
+	}
 	body := gtin14[:1] + detDigits(salt, "gtin:"+gtin14[1:13], 12)
 	cd, _ := gs1.ComputeMod10(body)
 	return body + string(cd)
 }
 
 func redactSSCC18(salt, sscc18 string) string {
+	if len(sscc18) < 17 {
+		return detDigits(salt, "sscc:"+sscc18, len(sscc18))
+	}
 	body := sscc18[:1] + detDigits(salt, "sscc:"+sscc18[1:17], 16)
 	cd, _ := gs1.ComputeMod10(body)
 	return body + string(cd)
 }
 
 func redactGLN13(salt, val string) string {
+	if len(val) < 12 {
+		return detDigits(salt, "gln:"+val, len(val))
+	}
 	body := detDigits(salt, "gln:"+val[:12], 12)
 	cd, _ := gs1.ComputeMod10(body)
 	return body + string(cd)
@@ -236,10 +245,16 @@ func RedactWithSalt(raw, salt string) Result {
 		sub := reSGTIN.FindStringSubmatch(m)
 		kind, gcp, itemRef, ser := sub[1], sub[2], sub[3], sub[4]
 		ind := itemRef[:1]
-		body12 := gcp + itemRef[1:]
-		redGTIN14 := redactGTIN14(salt, ind+body12+"0")
-		redGCP := redGTIN14[1 : 1+len(gcp)]
-		redItem := redGTIN14[:1] + redGTIN14[1+len(gcp):13]
+		var redGCP, redItem string
+		if len(gcp)+len(itemRef) == 13 {
+			body12 := gcp + itemRef[1:]
+			redGTIN14 := redactGTIN14(salt, ind+body12+"0")
+			redGCP = redGTIN14[1 : 1+len(gcp)]
+			redItem = redGTIN14[:1] + redGTIN14[1+len(gcp):13]
+		} else {
+			redGCP = detDigits(salt, "sgtin-gcp:"+gcp, len(gcp))
+			redItem = ind + detDigits(salt, "sgtin-item:"+gcp+"."+itemRef, len(itemRef)-1)
+		}
 		if kind == "idpat" || ser == "*" {
 			return "urn:epc:" + kind + ":sgtin:" + redGCP + "." + redItem + "." + ser
 		}
@@ -248,50 +263,76 @@ func RedactWithSalt(raw, salt string) Result {
 	s = reSSCC.ReplaceAllStringFunc(s, func(m string) string {
 		count++
 		sub := reSSCC.FindStringSubmatch(m)
-		gcp, serRef := sub[1], sub[2]
+		kind, gcp, serRef := sub[1], sub[2], sub[3]
 		ext := serRef[:1]
-		body16 := gcp + serRef[1:]
-		redSSCC := redactSSCC18(salt, ext+body16+"0")
-		redGCP := redSSCC[1 : 1+len(gcp)]
-		redSer := redSSCC[:1] + redSSCC[1+len(gcp):17]
-		return "urn:epc:id:sscc:" + redGCP + "." + redSer
+		var redGCP, redSer string
+		if len(gcp)+len(serRef) == 17 {
+			body16 := gcp + serRef[1:]
+			redSSCC := redactSSCC18(salt, ext+body16+"0")
+			redGCP = redSSCC[1 : 1+len(gcp)]
+			redSer = redSSCC[:1] + redSSCC[1+len(gcp):17]
+		} else {
+			redGCP = detDigits(salt, "sscc-gcp:"+gcp, len(gcp))
+			redSer = ext + detDigits(salt, "sscc-ser:"+gcp+"."+serRef, len(serRef)-1)
+		}
+		return "urn:epc:" + kind + ":sscc:" + redGCP + "." + redSer
 	})
 	s = reSGLN.ReplaceAllStringFunc(s, func(m string) string {
 		count++
 		sub := reSGLN.FindStringSubmatch(m)
-		gcp, loc, ext := sub[1], sub[2], sub[3]
-		redGLN := redactGLN13(salt, gcp+loc+"0")
-		emittedGLNs[redGLN] = true
-		redGCP := redGLN[:len(gcp)]
-		redLoc := redGLN[len(gcp):12]
+		kind, gcp, loc, ext := sub[1], sub[2], sub[3], sub[4]
+		var redGCP, redLoc string
+		if len(gcp)+len(loc) == 12 {
+			redGLN := redactGLN13(salt, gcp+loc+"0")
+			emittedGLNs[redGLN] = true
+			redGCP = redGLN[:len(gcp)]
+			redLoc = redGLN[len(gcp):12]
+		} else {
+			redGCP = detDigits(salt, "sgln-gcp:"+gcp, len(gcp))
+			redLoc = detDigits(salt, "sgln-loc:"+gcp+"."+loc, len(loc))
+		}
 		if ext != "0" {
 			ext = detTag(salt, "ext:"+ext, "EXT")
 		}
-		return "urn:epc:id:sgln:" + redGCP + "." + redLoc + "." + ext
+		return "urn:epc:" + kind + ":sgln:" + redGCP + "." + redLoc + "." + ext
 	})
 	s = reLGTIN.ReplaceAllStringFunc(s, func(m string) string {
 		count++
 		sub := reLGTIN.FindStringSubmatch(m)
 		gcp, itemRef, lot := sub[1], sub[2], sub[3]
 		ind := itemRef[:1]
-		body12 := gcp + itemRef[1:]
-		redGTIN14 := redactGTIN14(salt, ind+body12+"0")
-		redGCP := redGTIN14[1 : 1+len(gcp)]
-		redItem := redGTIN14[:1] + redGTIN14[1+len(gcp):13]
+		var redGCP, redItem string
+		if len(gcp)+len(itemRef) == 13 {
+			body12 := gcp + itemRef[1:]
+			redGTIN14 := redactGTIN14(salt, ind+body12+"0")
+			redGCP = redGTIN14[1 : 1+len(gcp)]
+			redItem = redGTIN14[:1] + redGTIN14[1+len(gcp):13]
+		} else {
+			redGCP = detDigits(salt, "lgtin-gcp:"+gcp, len(gcp))
+			redItem = ind + detDigits(salt, "lgtin-item:"+gcp+"."+itemRef, len(itemRef)-1)
+		}
 		return "urn:epc:class:lgtin:" + redGCP + "." + redItem + "." + detTag(salt, "lot:"+lot, "LOT")
 	})
 	s = reGRAI.ReplaceAllStringFunc(s, func(m string) string {
 		count++
 		sub := reGRAI.FindStringSubmatch(m)
-		gcp, assetType, ser := sub[1], sub[2], sub[3]
-		body := detDigits(salt, "grai:"+gcp+assetType, 12)
-		return "urn:epc:id:grai:" + body[:len(gcp)] + "." + body[len(gcp):] + "." + detTag(salt, "ser:"+ser, "SN")
+		kind, gcp, assetType, ser := sub[1], sub[2], sub[3], sub[4]
+		var redGCP, redAssetType string
+		if len(gcp)+len(assetType) == 12 {
+			body := detDigits(salt, "grai:"+gcp+assetType, 12)
+			redGCP = body[:len(gcp)]
+			redAssetType = body[len(gcp):]
+		} else {
+			redGCP = detDigits(salt, "grai-gcp:"+gcp, len(gcp))
+			redAssetType = detDigits(salt, "grai-type:"+gcp+"."+assetType, len(assetType))
+		}
+		return "urn:epc:" + kind + ":grai:" + redGCP + "." + redAssetType + "." + detTag(salt, "ser:"+ser, "SN")
 	})
 	s = reGIAI.ReplaceAllStringFunc(s, func(m string) string {
 		count++
 		sub := reGIAI.FindStringSubmatch(m)
-		gcp, asset := sub[1], sub[2]
-		return "urn:epc:id:giai:" + detDigits(salt, "giai:"+gcp, len(gcp)) + "." + detTag(salt, "asset:"+asset, "AST")
+		kind, gcp, asset := sub[1], sub[2], sub[3]
+		return "urn:epc:" + kind + ":giai:" + detDigits(salt, "giai:"+gcp, len(gcp)) + "." + detTag(salt, "asset:"+asset, "AST")
 	})
 	s = reDL.ReplaceAllStringFunc(s, func(m string) string {
 		return redactDigitalLink(m, salt, &count, emittedGLNs)
